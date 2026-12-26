@@ -7,6 +7,7 @@ import json
 import math
 import os
 import socket
+import ssl
 import threading
 import urllib.error
 import urllib.parse
@@ -64,11 +65,13 @@ class ProviderAudioError(RuntimeError):
         *,
         billing_uncertain=False,
         status_code=None,
+        timeout_seconds=None,
     ):
         super().__init__(message)
         self.code = code
         self.billing_uncertain = bool(billing_uncertain)
         self.status_code = status_code
+        self.timeout_seconds = timeout_seconds
 
 
 class BillingUncertainTimeoutError(ProviderAudioError):
@@ -80,13 +83,87 @@ class BillingUncertainTimeoutError(ProviderAudioError):
         *,
         status_code=None,
         code="billing_uncertain_timeout",
+        timeout_seconds=None,
     ):
         super().__init__(
             code,
             message,
             billing_uncertain=True,
             status_code=status_code,
+            timeout_seconds=timeout_seconds,
         )
+
+
+class _ProviderTLSHandshakeError(OSError):
+    """A TLS handshake failed before the HTTP request body was sent."""
+
+
+class _ProviderPreSendTimeout(TimeoutError):
+    """A connection timeout occurred before the HTTP request body was sent."""
+
+
+class _ProviderHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        try:
+            super().connect()
+        except ssl.SSLError as error:
+            self.close()
+            raise _ProviderTLSHandshakeError(
+                "TLS handshake failed before the request was sent."
+            ) from error
+        except TimeoutError as error:
+            self.close()
+            raise _ProviderPreSendTimeout(
+                "The connection timed out before the request was sent."
+            ) from error
+
+    def getresponse(self, *args, **kwargs):
+        try:
+            return super().getresponse(*args, **kwargs)
+        except http.client.HTTPException:
+            self.close()
+            raise
+
+
+class _ProviderHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, request):
+        kwargs = {"context": self._context}
+        if hasattr(self, "_check_hostname"):
+            kwargs["check_hostname"] = self._check_hostname
+        return self.do_open(_ProviderHTTPSConnection, request, **kwargs)
+
+
+def _definite_pre_send_failure(error):
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    return isinstance(
+        reason,
+        (
+            socket.gaierror,
+            ConnectionRefusedError,
+            _ProviderTLSHandshakeError,
+            _ProviderPreSendTimeout,
+        ),
+    )
+
+
+def _network_failure(error, *, timeout_seconds):
+    if _definite_pre_send_failure(error):
+        return ProviderAudioError(
+            "provider_connection_failed",
+            "The provider connection could not be established; no request was sent.",
+        )
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return BillingUncertainTimeoutError(
+            "The provider request timed out or its response was incomplete; do not retry.",
+            code="billing_uncertain_timeout",
+            timeout_seconds=timeout_seconds,
+        )
+    return BillingUncertainTimeoutError(
+        "The provider connection ended before a complete response arrived; do not retry.",
+        code="connection_lost",
+        timeout_seconds=timeout_seconds,
+    )
 
 
 class AudioProviderClient:
@@ -136,8 +213,11 @@ class AudioProviderClient:
 
     def _record_provider_error(self, error):
         if (
-            error.code == "rate_limited"
-            and error.status_code == 429
+            (
+                error.code == "rate_limited"
+                and error.status_code == 429
+                or error.code == "provider_connection_failed"
+            )
             and not error.billing_uncertain
         ):
             with self._lock:
@@ -203,7 +283,10 @@ class ElevenLabsSfxProvider:
     ):
         if api_key_provider is not None and not callable(api_key_provider):
             raise TypeError("The provider credential source must be callable.")
-        self.opener = opener or urllib.request.build_opener(_NoRedirect())
+        self.opener = opener or urllib.request.build_opener(
+            _ProviderHTTPSHandler(),
+            _NoRedirect(),
+        )
         configured_timeout = timeout_seconds
         if configured_timeout is None:
             configured_timeout = (
@@ -380,20 +463,30 @@ class ElevenLabsSfxProvider:
                         code="incomplete_stream",
                     )
         except urllib.error.HTTPError as error:
-            raise self._http_error(error) from None
-        except (TimeoutError, socket.timeout):
+            try:
+                provider_error = self._http_error(error)
+            finally:
+                error.close()
+            raise provider_error from None
+        except (TimeoutError, socket.timeout) as error:
+            if _definite_pre_send_failure(error):
+                raise ProviderAudioError(
+                    "provider_connection_failed",
+                    "The provider connection timed out before the request was sent.",
+                ) from None
             raise BillingUncertainTimeoutError(
                 "The ElevenLabs request timed out or its response was incomplete; do not retry.",
+                timeout_seconds=self.timeout_seconds,
             ) from None
-        except http.client.IncompleteRead:
-            raise BillingUncertainTimeoutError(
-                "The ElevenLabs audio response was incomplete; do not retry.",
-                code="incomplete_stream",
+        except (http.client.HTTPException, OSError, urllib.error.URLError) as error:
+            raise _network_failure(
+                error,
+                timeout_seconds=self.timeout_seconds,
             ) from None
-        except (OSError, urllib.error.URLError):
-            raise BillingUncertainTimeoutError(
-                "The ElevenLabs connection ended unexpectedly; do not retry.",
-                code="billing_uncertain",
+        except http.client.IncompleteRead as error:
+            raise _network_failure(
+                error,
+                timeout_seconds=self.timeout_seconds,
             ) from None
         if len(content) > MAX_RESPONSE_BYTES:
             raise BillingUncertainTimeoutError(
@@ -459,7 +552,10 @@ class GeminiAudioProvider:
         if api_key_provider is not None and not callable(api_key_provider):
             raise TypeError("The provider credential source must be callable.")
         self.engine = provider_engine or engine
-        self.opener = opener or urllib.request.build_opener(_NoRedirect())
+        self.opener = opener or urllib.request.build_opener(
+            _ProviderHTTPSHandler(),
+            _NoRedirect(),
+        )
         configured_timeout = timeout_seconds
         if configured_timeout is None:
             configured_timeout = (
@@ -513,6 +609,7 @@ class GeminiAudioProvider:
             raise BillingUncertainTimeoutError(
                 "The provider response did not contain complete usable speech audio.",
                 code="incomplete_stream",
+                timeout_seconds=self.timeout_seconds,
             ) from None
         if not pcm or len(pcm) % 2:
             raise BillingUncertainTimeoutError(
@@ -609,6 +706,7 @@ class GeminiAudioProvider:
             raise BillingUncertainTimeoutError(
                 "The provider response did not contain complete usable multi-speaker audio.",
                 code="incomplete_stream",
+                timeout_seconds=self.timeout_seconds,
             ) from None
         if not pcm or len(pcm) % 2:
             raise BillingUncertainTimeoutError(
@@ -642,6 +740,7 @@ class GeminiAudioProvider:
             raise BillingUncertainTimeoutError(
                 "The provider response was incomplete or invalid.",
                 code="incomplete_stream",
+                timeout_seconds=self.timeout_seconds,
             ) from None
         output = data.get("output_audio") if isinstance(data, dict) else None
         encoded = output.get("data") if isinstance(output, dict) else None
@@ -665,10 +764,12 @@ class GeminiAudioProvider:
             raise BillingUncertainTimeoutError(
                 "The provider response contained incomplete music audio.",
                 code="incomplete_stream",
+                timeout_seconds=self.timeout_seconds,
             ) from None
         if not audio:
             raise BillingUncertainTimeoutError(
                 "The provider response contained no usable music audio.",
+                timeout_seconds=self.timeout_seconds,
             )
         return audio
 
@@ -711,6 +812,7 @@ class GeminiAudioProvider:
             raise BillingUncertainTimeoutError(
                 "The provider response was incomplete or invalid.",
                 code="incomplete_stream",
+                timeout_seconds=self.timeout_seconds,
             ) from None
 
     def _open(self, request):
@@ -747,6 +849,7 @@ class GeminiAudioProvider:
                     )
                 content = response.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as error:
+            error.close()
             if error.code == 429:
                 raise ProviderAudioError(
                     "rate_limited",
@@ -758,24 +861,32 @@ class GeminiAudioProvider:
                     f"The provider returned HTTP {error.code}; do not retry.",
                     status_code=error.code,
                     code="provider_rejected",
+                    timeout_seconds=self.timeout_seconds,
                 ) from None
             raise ProviderAudioError(
                 "provider_rejected",
                 f"The provider returned HTTP {error.code}.",
                 status_code=error.code,
             ) from None
-        except (TimeoutError, socket.timeout):
+        except (TimeoutError, socket.timeout) as error:
+            if _definite_pre_send_failure(error):
+                raise ProviderAudioError(
+                    "provider_connection_failed",
+                    "The provider connection timed out before the request was sent.",
+                ) from None
             raise BillingUncertainTimeoutError(
                 "The provider request timed out or its response was incomplete; do not retry.",
+                timeout_seconds=self.timeout_seconds,
             ) from None
-        except http.client.IncompleteRead:
-            raise BillingUncertainTimeoutError(
-                "The provider response was incomplete; do not retry."
+        except (http.client.HTTPException, OSError, urllib.error.URLError) as error:
+            raise _network_failure(
+                error,
+                timeout_seconds=self.timeout_seconds,
             ) from None
-        except (OSError, urllib.error.URLError):
-            raise BillingUncertainTimeoutError(
-                "The provider connection ended unexpectedly; do not retry.",
-                code="billing_uncertain",
+        except http.client.IncompleteRead as error:
+            raise _network_failure(
+                error,
+                timeout_seconds=self.timeout_seconds,
             ) from None
         if len(content) > MAX_RESPONSE_BYTES:
             raise BillingUncertainTimeoutError(

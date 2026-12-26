@@ -1,9 +1,11 @@
 """Reviewed authored-script batch production with explicit provider safeguards."""
 
 import copy
+from array import array
 from datetime import date, datetime, timezone
 import difflib
 import hashlib
+import hmac
 import io
 import json
 import math
@@ -12,6 +14,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -111,6 +114,16 @@ TERMINAL_STATES = {
     "billing_uncertain",
     "cancelled",
 }
+CONTINUABLE_STOP_REASON_CODES = frozenset({
+    "provider_timeout",
+    "connection_lost",
+    "server_error",
+    "provider_connection_failed",
+    "provider_error",
+    "invalid_audio",
+    "request_limit_reached",
+    "request_rejected",
+})
 CHRISTMAS_MUSIC_THEMES = {
     "save_santa",
     "christmas_murder_mystery",
@@ -355,6 +368,23 @@ def _sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _music_max_duration(duration):
+    return duration + max(2.0, duration * 0.1)
+
+
+def _music_cache_reference(descriptor, cue, cue_index):
+    cache_ref = cue.get("music_cache")
+    if isinstance(cache_ref, dict):
+        return cache_ref
+    cache_by_cue = descriptor.get("music_cache_by_cue")
+    cache_ref = (
+        cache_by_cue.get(str(cue_index))
+        if isinstance(cache_by_cue, dict)
+        else None
+    )
+    return cache_ref if isinstance(cache_ref, dict) else None
+
+
 def _plan_descriptor_matches_hash(descriptor, plan_hash):
     if not isinstance(descriptor, dict):
         return False
@@ -413,6 +443,93 @@ def _atomic_write(path, content, *, mode=0o600):
         except FileNotFoundError:
             pass
         raise
+
+
+def _atomic_write_verified(path, content, validator, *, mode=0o600):
+    path = Path(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}-",
+        suffix=".pending",
+        dir=path.parent,
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as target:
+            target.write(content)
+            target.flush()
+            os.fsync(target.fileno())
+        if os.name == "posix":
+            os.chmod(temporary_name, mode)
+        if not validator(Path(temporary_name)):
+            raise ValueError("Temporary audio failed on-disk verification.")
+        _atomic_replace(temporary_name, path)
+    except Exception:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _valid_non_silent_wav_file(
+    path,
+    *,
+    min_duration=0.05,
+    max_duration=None,
+    sample_rate=None,
+    channels=None,
+):
+    try:
+        source = io.BytesIO(path) if isinstance(path, bytes) else os.fspath(path)
+        with wave.open(source, "rb") as wav_file:
+            source_channels = wav_file.getnchannels()
+            source_width = wav_file.getsampwidth()
+            source_rate = wav_file.getframerate()
+            frame_count = wav_file.getnframes()
+            duration = frame_count / source_rate if source_rate > 0 else 0.0
+            if (
+                wav_file.getcomptype() != "NONE"
+                or source_channels not in {1, 2}
+                or (channels is not None and source_channels != channels)
+                or source_width != 2
+                or not 8000 <= source_rate <= 96000
+                or (sample_rate is not None and source_rate != sample_rate)
+                or frame_count <= 0
+                or duration <= min_duration
+                or (
+                    max_duration is not None
+                    and duration > max_duration
+                )
+            ):
+                return False
+            remaining = frame_count
+            sample_count = 0
+            square_total = 0
+            peak = 0
+            while remaining:
+                chunk_frames = min(remaining, 8192)
+                raw = wav_file.readframes(chunk_frames)
+                if len(raw) != chunk_frames * source_channels * source_width:
+                    return False
+                samples = array("h")
+                samples.frombytes(raw)
+                if sys.byteorder != "little":
+                    samples.byteswap()
+                if not samples:
+                    return False
+                peak = max(peak, abs(min(samples)), abs(max(samples)))
+                sumprod = getattr(math, "sumprod", None)
+                square_total += (
+                    sumprod(samples, samples)
+                    if callable(sumprod)
+                    else sum(sample * sample for sample in samples)
+                )
+                sample_count += len(samples)
+                remaining -= chunk_frames
+            rms = math.sqrt(square_total / sample_count) if sample_count else 0.0
+            return peak > 1 and rms > 1.0
+    except (OSError, EOFError, ZeroDivisionError, wave.Error):
+        return False
 
 
 def _read_source(value):
@@ -1624,14 +1741,115 @@ def _safe_job(job):
         "import_summary",
         "auto_cleanup",
         "package_cleanup_status",
+        "progress_schema_version",
+        "newly_recorded_items",
+        "mix_progress",
+        "stop_reason_code",
+        "stop_reason_title",
+        "stop_reason_detail",
+        "interrupted_item_label",
+        "billing_may_have_occurred",
     )
     result = {key: copy.deepcopy(job.get(key)) for key in keys if key in job}
+    prior_stop = job.get("continued_from_stop")
+    if isinstance(prior_stop, dict):
+        result["continued_from_stop"] = {
+            key: copy.deepcopy(prior_stop[key])
+            for key in (
+                "stop_reason_code",
+                "stop_reason_title",
+                "stop_reason_detail",
+                "interrupted_item_label",
+                "billing_may_have_occurred",
+            )
+            if key in prior_stop
+        }
     result["billing_uncertain"] = job.get("status") == "billing_uncertain"
     result["max_requests"] = job.get("hard_request_limit", 0)
     result["max_provider_requests"] = job.get("hard_request_limit", 0)
     result["report_available"] = job.get("report_available") is True
     result["package_available"] = job.get("package_available") is True
     return result
+
+
+def _nonnegative_count(value):
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _job_progress_message(job):
+    status = job.get("status")
+    stage = job.get("stage")
+    mode = job.get("mode")
+    if status in {"completed", "needs_review"}:
+        return "Step 3 of 3: Mixing finished scenes & packaging · Story package complete"
+    if status == "cancelled":
+        return "Production cancelled; saved work was preserved."
+    if status in {"failed", "permanent_failure", "billing_uncertain"}:
+        return "Production stopped; review the reason below."
+    if status == "paused":
+        return "Production is safely paused between items."
+    if status == "queued" and stage == "queued":
+        return "Waiting to start..."
+    active = (
+        status in {"running", "pause_requested"}
+        or (status == "queued" and stage != "queued")
+    )
+    if not active:
+        return "Production progress is being checked."
+    if job.get("provider_synthesis_pending") is True:
+        total = _nonnegative_count(job.get("total_items"))
+        completed = min(
+            total,
+            _nonnegative_count(job.get("completed_items")),
+        )
+        suffix = f" · {completed} of {total} scenes ready" if total else ""
+        label = (
+            "Recording new audio from Google"
+            if mode in {"execute", None}
+            else "Preparing rehearsal audio"
+        )
+        return f"Step 2 of 3: {label}{suffix}"
+    if stage in {"saved_recordings", "recording_verification", "resuming"}:
+        return "Step 1 of 3: Checking saved recordings"
+    if stage in {
+        "speech",
+        "music",
+        "provider_synthesis",
+        "audio_resolution",
+        "rate_limited",
+    }:
+        return (
+            "Step 2 of 3: Recording new audio from Google"
+            if mode in {"execute", None}
+            else "Step 2 of 3: Preparing rehearsal audio"
+        )
+    if isinstance(stage, str):
+        match = re.fullmatch(r"mix:(\d+)/(\d+)", stage)
+        mix_progress = job.get("mix_progress")
+        if match:
+            ready, total = (int(value) for value in match.groups())
+            return (
+                "Step 3 of 3: Mixing finished scenes & packaging · "
+                f"Mixing scenes: {ready} of {total} ready"
+            )
+        if stage == "mixing" and isinstance(mix_progress, dict):
+            ready = _nonnegative_count(mix_progress.get("scenes_ready"))
+            total = _nonnegative_count(mix_progress.get("scenes_total"))
+            return (
+                "Step 3 of 3: Mixing finished scenes & packaging · "
+                f"Mixing scenes: {ready} of {total} ready"
+            )
+        if stage in {
+            "packaging",
+            "package_import",
+            "package_import_report",
+            "complete",
+        }:
+            return (
+                "Step 3 of 3: Mixing finished scenes & packaging · "
+                "Packaging finished story..."
+            )
+    return "Production progress is being checked."
 
 
 def _job_failure_summary(job):
@@ -1643,6 +1861,14 @@ def _job_failure_summary(job):
         "paused",
     }:
         return None
+    title = job.get("stop_reason_title")
+    detail = job.get("stop_reason_detail")
+    if isinstance(title, str) and title.strip():
+        return (
+            f"{title.strip()}. {detail.strip()}"
+            if isinstance(detail, str) and detail.strip()
+            else title.strip()
+        )
     failures = job.get("failures")
     failure = next(
         (item for item in reversed(failures) if isinstance(item, dict)),
@@ -1723,6 +1949,146 @@ def _job_failure_summary(job):
             "action."
         )
     return None
+
+
+def _provider_stop_metadata(error, job, *, timeout_seconds=None):
+    status_code = error.status_code
+    code = error.code
+    interrupted = job.get("in_flight")
+    item_kind = (
+        interrupted.get("item_kind")
+        if isinstance(interrupted, dict)
+        else None
+    )
+    label = (
+        "the current music cue"
+        if item_kind == "music"
+        else "the current speech recording"
+    )
+    billing_may_have_occurred = bool(
+        error.billing_uncertain
+        or status_code == 408
+        or (type(status_code) is int and status_code >= 500)
+    )
+    if code == "rate_limited" and status_code == 429:
+        reason_code = "rate_limited"
+        title = "Google paused production after a rate limit"
+        detail = (
+            "No automatic retry was made. Wait for the provider limit to reset, "
+            "then continue only with fresh request approval."
+        )
+    elif type(status_code) is int and status_code >= 500:
+        reason_code = "server_error"
+        title = "Google returned a server error while generating audio"
+        detail = (
+            f"Google returned HTTP {status_code}. The request may have been "
+            "billed, but no usable clip was confirmed. Continuing will verify "
+            "saved audio and re-request only missing clips."
+        )
+    elif code == "billing_uncertain_timeout":
+        timeout = error.timeout_seconds
+        if (
+            not isinstance(timeout, (int, float))
+            or isinstance(timeout, bool)
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            timeout = timeout_seconds
+        if (
+            isinstance(timeout, (int, float))
+            and not isinstance(timeout, bool)
+            and math.isfinite(timeout)
+            and timeout > 0
+        ):
+            seconds = int(round(timeout))
+            wait = (
+                f"{seconds // 60} minute"
+                f"{'s' if seconds // 60 != 1 else ''}"
+                if seconds % 60 == 0
+                else f"{seconds} seconds"
+            )
+        else:
+            wait = "the configured time limit"
+        reason_code = "provider_timeout"
+        title = f"Timed out after {wait} waiting for Google"
+        detail = (
+            "The request may have been billed even though no usable clip was "
+            "saved. Continuing will verify the saved audio and request any "
+            "missing clip again."
+        )
+    elif status_code == 408:
+        reason_code = "provider_timeout"
+        title = "Google timed out while generating audio"
+        detail = (
+            "Google returned HTTP 408. The request may have been billed even "
+            "though no usable clip was saved. Continuing will verify saved "
+            "audio and re-request only missing clips."
+        )
+    elif code == "invalid_audio":
+        reason_code = "invalid_audio"
+        title = "Google returned damaged or silent audio"
+        detail = (
+            "Google returned damaged or silent audio. This request may have "
+            "been billed; Continue will verify saved recordings and request "
+            "only audio that is still missing."
+        )
+    elif code in {"connection_lost", "incomplete_stream", "billing_uncertain"}:
+        reason_code = "connection_lost"
+        title = "Connection lost while waiting for Google"
+        detail = (
+            "The request may have been billed, but the response did not contain "
+            "a confirmed usable clip. Continuing will verify saved audio and "
+            "re-request only missing clips."
+        )
+    elif code == "hard_request_limit_reached":
+        reason_code = "request_limit_reached"
+        title = "Approved request limit reached before the next clip was sent"
+        detail = (
+            "No additional provider request was sent. Continuing requires fresh "
+            "approval for a cumulative request limit."
+        )
+    elif not billing_may_have_occurred:
+        reason_code = (
+            "provider_connection_failed"
+            if code == "provider_connection_failed"
+            else "request_rejected"
+        )
+        title = (
+            "Could not connect to Google"
+            if code == "provider_connection_failed"
+            else "Google rejected the audio request"
+        )
+        detail = (
+            "The provider connection could not be established, so no request was sent. "
+            "Correct the local connection before continuing."
+            if code == "provider_connection_failed"
+            else (
+                "Google rejected the request before generating audio, so it is "
+                "not expected to have been billed. Correct the request or provider "
+                "configuration before continuing."
+            )
+        )
+    else:
+        reason_code = "provider_error"
+        title = "Google did not return a confirmed audio result"
+        detail = (
+            "The request may have been billed. No automatic retry was made; "
+            "verify saved audio before choosing Continue."
+        )
+    return {
+        "stop_reason_code": reason_code,
+        "stop_reason_title": title,
+        "stop_reason_detail": detail,
+        "interrupted_item_label": label,
+        "billing_may_have_occurred": billing_may_have_occurred,
+        "interrupted_item_key_sha256": (
+            interrupted.get("item_key_sha256")
+            if isinstance(interrupted, dict)
+            and isinstance(interrupted.get("item_key_sha256"), str)
+            and re.fullmatch(r"[a-f0-9]{64}", interrupted["item_key_sha256"])
+            else None
+        ),
+    }
 
 
 class BatchProducer:
@@ -7379,12 +7745,21 @@ class BatchProducer:
                     "mode": mode,
                     "status": "queued",
                     "stage": "queued",
+                    "progress_schema_version": 1,
                     "completed_items": 0,
                     "total_items": self._item_count(descriptor),
                     "event_count": len(descriptor["events"]),
+                    "combine_two_speaker_scenes": descriptor.get(
+                        "combine_two_speaker_scenes",
+                        descriptor.get("production", {}).get(
+                            "combine_two_speaker_scenes",
+                            False,
+                        ),
+                    ),
                     "request_count": request_count,
                     "requests_started": 0,
                     "requests_counted": 0,
+                    "newly_recorded_items": 0,
                     "rate_limit_rejections": 0,
                     "hard_request_limit": (
                         hard_request_limit if mode == "execute" else 0
@@ -7407,7 +7782,7 @@ class BatchProducer:
                     "warning_codes": list(descriptor.get("warnings", [])),
                     "failures": [],
                     "outcome": None,
-                    "next_action": "The production job is queued.",
+                    "next_action": "Waiting to start...",
                     "in_flight": None,
                     "paths": {},
                 }
@@ -7500,8 +7875,66 @@ class BatchProducer:
         failure_summary = _job_failure_summary(job)
         result["failure_summary"] = failure_summary
         result["last_error_message"] = failure_summary
+        progress_message = _job_progress_message(job)
+        result["progress_message"] = progress_message
+        result["status_text"] = progress_message
+        result["progress_step"] = next(
+            (
+                step
+                for step, prefix in (
+                    (1, "Step 1 of 3:"),
+                    (2, "Step 2 of 3:"),
+                    (3, "Step 3 of 3:"),
+                )
+                if progress_message.startswith(prefix)
+            ),
+            0,
+        )
+        result["continue_available"] = (
+            job.get("mode") == "execute"
+            and self._continue_eligible(job)
+        )
+        requests_sent = _nonnegative_count(
+            job.get("requests_counted", job.get("requests_started", 0))
+        )
+        approved_requests = _nonnegative_count(
+            job.get(
+                "hard_request_limit",
+                job.get("request_count", 0),
+            )
+        )
+        total_pieces = (
+            _nonnegative_count(self._item_count(descriptor))
+            if isinstance(descriptor, dict)
+            else _nonnegative_count(job.get("total_items", 0))
+        )
+        completed_pieces = min(
+            total_pieces,
+            _nonnegative_count(job.get("completed_items", 0)),
+        )
+        cached_pieces = 0
         if isinstance(descriptor, dict):
-            result.update(self._job_work_summary(job, descriptor))
+            work_summary = self._job_work_summary(job, descriptor)
+            total_pieces = _nonnegative_count(self._item_count(descriptor))
+            completed_keys = job.get("completed_item_keys")
+            valid_completed_keys = (
+                {
+                    key for key in completed_keys
+                    if isinstance(key, str)
+                    and re.fullmatch(r"[a-f0-9]{64}", key)
+                }
+                if isinstance(completed_keys, list)
+                else set()
+            )
+            completed_count = _nonnegative_count(
+                job.get("completed_items", 0)
+            )
+            if len(valid_completed_keys) >= completed_count:
+                cached_pieces = min(
+                    max(0, total_pieces - completed_pieces),
+                    _nonnegative_count(work_summary.get("cached_items")),
+                )
+            result.update(work_summary)
             production = descriptor.get("production")
             production = production if isinstance(production, dict) else {}
             result["combine_two_speaker_scenes"] = descriptor.get(
@@ -7512,6 +7945,54 @@ class BatchProducer:
                 "multi_speaker_turn_cap",
                 DEFAULT_MULTI_SPEAKER_TURN_CAP,
             )
+        ready_pieces = min(total_pieces, completed_pieces + cached_pieces)
+        progress_tracking = (
+            job.get("progress_schema_version") == 1
+            or "newly_recorded_items" in job
+        )
+        item_records = job.get("items")
+        generated_pieces = _nonnegative_count(job.get("newly_recorded_items"))
+        if isinstance(item_records, dict):
+            generated_pieces = max(
+                generated_pieces,
+                sum(
+                    _nonnegative_count(item.get("story_pieces", 0))
+                    for item in item_records.values()
+                    if isinstance(item, dict)
+                    and item.get("audio_origin") == "generated"
+                ),
+            )
+        generated_pieces = min(ready_pieces, generated_pieces)
+        cached_display = max(0, ready_pieces - generated_pieces)
+        remaining_pieces = max(0, total_pieces - ready_pieces)
+        result["paid_requests_sent"] = requests_sent
+        result["approved_billable_requests"] = approved_requests
+        result["story_pieces_ready"] = ready_pieces
+        result["story_pieces_total"] = total_pieces
+        result["story_pieces_newly_recorded"] = generated_pieces
+        result["story_pieces_cached"] = cached_display
+        result["story_pieces_remaining"] = remaining_pieces
+        result["story_piece_breakdown_available"] = progress_tracking
+        result["story_piece_helper_note"] = (
+            "Story pieces count every individual line, cached replay, and "
+            "two-speaker scene line; grouped two-speaker lines can use one paid request."
+        )
+        result["production_progress"] = {
+            "step": result["progress_step"],
+            "message": progress_message,
+            "paid_requests_sent": requests_sent,
+            "approved_billable_requests": approved_requests,
+            "story_pieces_ready": ready_pieces,
+            "story_pieces_total": total_pieces,
+            "story_pieces_newly_recorded": generated_pieces,
+            "story_pieces_cached": cached_display,
+            "story_pieces_remaining": remaining_pieces,
+            "story_piece_breakdown_available": progress_tracking,
+        }
+        result["billing_may_have_occurred"] = (
+            job.get("billing_may_have_occurred") is True
+            or job.get("status") == "billing_uncertain"
+        )
         return result
 
     def _job_work_summary(self, job, descriptor):
@@ -7529,10 +8010,17 @@ class BatchProducer:
         mode = job.get("mode")
         provider_kind = "mock" if mode == "mock" else "gemini-v1"
 
-        def has_generated_cache(item_key, model, text, voice, direction, duration):
-            if mode == "mock":
-                return False
-            signature = _sha256(_canonical_json({
+        def has_generated_cache(
+            item_key,
+            model,
+            text,
+            voice,
+            direction,
+            duration,
+            multi_speaker_turns=None,
+            multi_speaker_voice_map=None,
+        ):
+            signature_fields = {
                 "plan_hash": job.get("plan_hash"),
                 "provider_kind": provider_kind,
                 "item_key": item_key,
@@ -7541,8 +8029,63 @@ class BatchProducer:
                 "voice": voice,
                 "direction": direction,
                 "duration": duration,
-            }))
-            return self._read_cache(signature) is not None
+            }
+            if multi_speaker_turns is not None:
+                signature_fields.update({
+                    "synthesis_kind": "multi_speaker_v1",
+                    "speaker_voice_map": multi_speaker_voice_map,
+                    "turns": multi_speaker_turns,
+                })
+            if mode == "mock":
+                return False
+            signature = _sha256(_canonical_json(signature_fields))
+            generated = self._read_cache(signature)
+            if generated is None:
+                return False
+            try:
+                normalized = self._normalize_generated_cache(
+                    generated,
+                    model,
+                    item_key,
+                    duration,
+                )
+            except (
+                OSError,
+                ValueError,
+                BatchProductionError,
+                audio_mixer.AudioMixError,
+                subprocess.TimeoutExpired,
+            ):
+                return False
+            if mode == "execute":
+                try:
+                    mock_audio = (
+                        self._mock_multi_speaker_audio(
+                            multi_speaker_turns,
+                            multi_speaker_voice_map,
+                            model,
+                        )
+                        if multi_speaker_turns is not None
+                        else self._mock_audio_for(
+                            model,
+                            text,
+                            voice,
+                            direction,
+                            duration,
+                        )
+                    )
+                    if mock_audio is not None:
+                        mock_audio = self._normalize_generated_cache(
+                            mock_audio,
+                            model,
+                            item_key,
+                            duration,
+                        )
+                except Exception:
+                    mock_audio = None
+                if mock_audio is not None and normalized == mock_audio:
+                    return False
+            return True
 
         adventure = descriptor.get("adventure", {})
         metadata = adventure.get("metadata", {}) if isinstance(adventure, dict) else {}
@@ -7551,12 +8094,92 @@ class BatchProducer:
         reusable = descriptor.get("reusable", {})
         reusable_revisions = descriptor.get("reusable_revisions", {})
         tts_models = descriptor.get("tts_models", {})
+        groups_by_start = {
+            (event_id, group["turn_indices"][0]): group
+            for event_id, groups in descriptor.get(
+                "multi_speaker_groups",
+                {},
+            ).items()
+            for group in groups
+            if (
+                isinstance(group, dict)
+                and isinstance(group.get("turn_indices"), list)
+                and group["turn_indices"]
+            )
+        }
+        grouped_turns = {
+            (event_id, index)
+            for event_id, groups in descriptor.get(
+                "multi_speaker_groups",
+                {},
+            ).items()
+            for group in groups
+            if isinstance(group, dict)
+            for index in group.get("turn_indices", [])
+        }
 
         for event_id, turns in descriptor.get("script", {}).items():
             if not isinstance(turns, list):
                 continue
             for turn_index, turn in enumerate(turns):
                 if not isinstance(turn, dict) or turn.get("type") == "sfx":
+                    continue
+                group = groups_by_start.get((event_id, turn_index))
+                if group is not None:
+                    indices = group["turn_indices"]
+                    group_turns = [turns[index] for index in indices]
+                    request_item_key = (
+                        f"speech-batch:{event_id}:"
+                        f"{indices[0]}-{indices[-1]}"
+                    )
+                    cache_ref = group.get("speech_cache")
+                    locally_available = False
+                    if isinstance(cache_ref, dict):
+                        cached_group = self._read_speech_cache(
+                            cache_ref.get("key_sha256"),
+                            expected_master_sha256=cache_ref.get(
+                                "master_sha256"
+                            ),
+                            expected_telephone_sha256=cache_ref.get(
+                                "telephone_sha256"
+                            ),
+                            include_audio=False,
+                        )
+                        if cached_group is None:
+                            cached_group = self._read_speech_cache(
+                                cache_ref.get("key_sha256"),
+                                include_audio=False,
+                            )
+                        locally_available = cached_group is not None
+                    provider_turns = [
+                        {
+                            "speaker_id": turn["speaker_id"],
+                            "text": turn["text"],
+                            "direction": _turn_tts_direction(turn),
+                        }
+                        for turn in group_turns
+                    ]
+                    speaker_voices = group.get("speaker_voices", {})
+                    if not locally_available:
+                        locally_available = has_generated_cache(
+                            request_item_key,
+                            group.get("model"),
+                            " ".join(turn["text"] for turn in group_turns),
+                            _canonical_json(speaker_voices).decode("utf-8"),
+                            "",
+                            None,
+                            provider_turns,
+                            speaker_voices,
+                        )
+                    for index in indices:
+                        if completed_item(f"speech:{event_id}:{index}"):
+                            continue
+                        if locally_available:
+                            cached_items += 1
+                        else:
+                            remaining_speech += 1
+                    continue
+                if (event_id, turn_index) in grouped_turns:
                     continue
                 item_key = f"speech:{event_id}:{turn_index}"
                 if completed_item(item_key):
@@ -7583,7 +8206,7 @@ class BatchProducer:
                     )
                     if cached_audio is not None:
                         cached_items += 1
-                    continue
+                        continue
                 if not locally_available and isinstance(cached_speech, dict):
                     locally_available = self._read_speech_cache(
                         cached_speech.get("key_sha256"),
@@ -7593,6 +8216,11 @@ class BatchProducer:
                         ),
                         include_audio=False,
                     ) is not None
+                    if not locally_available:
+                        locally_available = self._read_speech_cache(
+                            cached_speech.get("key_sha256"),
+                            include_audio=False,
+                        ) is not None
                 model = tts_models.get(turn_key)
                 if (
                     not locally_available
@@ -7618,8 +8246,12 @@ class BatchProducer:
             item_key = f"music:{cue_index}"
             if completed_item(item_key):
                 continue
-            music_cache = cue.get("music_cache")
-            if isinstance(music_cache, dict):
+            music_cache = _music_cache_reference(
+                descriptor,
+                cue,
+                cue_index,
+            )
+            if music_cache is not None:
                 duration = cue.get(
                     "synthesis_duration_seconds",
                     cue.get("duration_seconds"),
@@ -7634,6 +8266,14 @@ class BatchProducer:
                     ),
                     include_audio=False,
                 ) is not None
+                if not locally_available:
+                    locally_available = self._read_music_cache(
+                        music_cache.get("key_sha256"),
+                        model=cue.get("model"),
+                        prompt=cue.get("prompt"),
+                        duration=duration,
+                        include_audio=False,
+                    ) is not None
                 if locally_available:
                     cached_items += 1
                 else:
@@ -7660,6 +8300,771 @@ class BatchProducer:
             "remaining_music_items": remaining_music,
             "cached_items": cached_items,
         }
+
+    def _scratch_continue_verification(self, job, descriptor):
+        self.invalidate_audio_cache_validation()
+        scripts = descriptor.get("script")
+        if not isinstance(scripts, dict):
+            raise BatchProductionError(
+                "continue_plan_invalid",
+                "The saved production plan cannot be verified safely.",
+                stage="continue_verification",
+            )
+        adventure = descriptor.get("adventure", {})
+        metadata = adventure.get("metadata", {}) if isinstance(adventure, dict) else {}
+        theme_id = metadata.get("theme_id") if isinstance(metadata, dict) else None
+        reusable = descriptor.get("reusable", {})
+        reusable_revisions = descriptor.get("reusable_revisions", {})
+        speech_cache = descriptor.get("speech_cache", {})
+        tts_models = descriptor.get("tts_models", {})
+        groups_by_start = {
+            (event_id, group["turn_indices"][0]): group
+            for event_id, groups in descriptor.get(
+                "multi_speaker_groups",
+                {},
+            ).items()
+            for group in groups
+            if isinstance(group, dict)
+            and isinstance(group.get("turn_indices"), list)
+            and group["turn_indices"]
+        }
+        total_pieces = 0
+        verified_pieces = 0
+        verified_item_keys = set()
+        verified_request_keys = set()
+        remaining_request_keys = set()
+        fingerprint = []
+        verified_group_audio = {}
+        verified_single_audio = {}
+        verified_generated_signatures = set()
+        job_items = job.get("items")
+        if not isinstance(job_items, dict):
+            job_items = {}
+
+        def read_generated_audio(
+            generated,
+            item_key,
+            model,
+            text,
+            voice,
+            direction,
+            duration,
+            multi_speaker_turns=None,
+            multi_speaker_voice_map=None,
+        ):
+            try:
+                audio = self._normalize_generated_cache(
+                    generated,
+                    model,
+                    item_key,
+                    duration,
+                )
+            except (
+                OSError,
+                ValueError,
+                BatchProductionError,
+                audio_mixer.AudioMixError,
+                subprocess.TimeoutExpired,
+            ):
+                return None
+            if job.get("mode") == "execute":
+                try:
+                    mock_audio = (
+                        self._mock_multi_speaker_audio(
+                            multi_speaker_turns,
+                            multi_speaker_voice_map,
+                            model,
+                        )
+                        if multi_speaker_turns is not None
+                        else self._mock_audio_for(
+                            model,
+                            text,
+                            voice,
+                            direction,
+                            duration,
+                        )
+                    )
+                    if mock_audio is not None:
+                        mock_audio = self._normalize_generated_cache(
+                            mock_audio,
+                            model,
+                            item_key,
+                            duration,
+                        )
+                except Exception:
+                    mock_audio = None
+                if mock_audio is not None and audio == mock_audio:
+                    return None
+            return audio
+
+        def fingerprint_item(item_key, audio):
+            fingerprint.append((
+                _sha256(item_key.encode("utf-8")),
+                _sha256(audio) if isinstance(audio, bytes) else "missing",
+            ))
+
+        def mark_verified(item_key, audio, signature=None):
+            nonlocal verified_pieces
+            verified_pieces += 1
+            verified_item_keys.add(_sha256(item_key.encode("utf-8")))
+            generated_item = job_items.get(signature)
+            if (
+                isinstance(signature, str)
+                and isinstance(generated_item, dict)
+                and generated_item.get("audio_origin") == "generated"
+            ):
+                verified_generated_signatures.add(signature)
+            fingerprint_item(item_key, audio)
+
+        for event_id, turns in sorted(
+            scripts.items(),
+            key=lambda item: (item[0].startswith("replay:"), item[0]),
+        ):
+            if not isinstance(turns, list):
+                raise BatchProductionError(
+                    "continue_plan_invalid",
+                    "The saved production script cannot be verified safely.",
+                    stage="continue_verification",
+                )
+            turn_index = 0
+            while turn_index < len(turns):
+                group = groups_by_start.get((event_id, turn_index))
+                if group is not None:
+                    indices = group["turn_indices"]
+                    group_turns = [turns[index] for index in indices]
+                    request_item_key = (
+                        f"speech-batch:{event_id}:"
+                        f"{indices[0]}-{indices[-1]}"
+                    )
+                    cache_key = group.get("cache_key_sha256")
+                    audio = verified_group_audio.get(cache_key)
+                    cache_ref = group.get("speech_cache")
+                    provider_turns = [
+                        {
+                            "speaker_id": turn["speaker_id"],
+                            "text": turn["text"],
+                            "direction": _turn_tts_direction(turn),
+                        }
+                        for turn in group_turns
+                    ]
+                    cache_signature = self._generated_audio_signature(
+                        job,
+                        request_item_key,
+                        group.get("model"),
+                        " ".join(turn["text"] for turn in group_turns),
+                        _canonical_json(
+                            group.get("speaker_voices", {})
+                        ).decode("utf-8"),
+                        "",
+                        None,
+                        provider_turns,
+                        group.get("speaker_voices", {}),
+                    )
+                    if audio is None and isinstance(cache_ref, dict):
+                        cached = self._read_speech_cache(
+                            cache_ref.get("key_sha256"),
+                            expected_master_sha256=cache_ref.get(
+                                "master_sha256"
+                            ),
+                            expected_telephone_sha256=cache_ref.get(
+                                "telephone_sha256"
+                            ),
+                        )
+                        if cached is not None:
+                            audio = cached["master"]
+                    if audio is None and isinstance(cache_key, str):
+                        cached = self._read_speech_cache(cache_key)
+                        if cached is not None:
+                            audio = cached["master"]
+                    if audio is None:
+                        generated = self._read_cache(cache_signature)
+                        if generated is not None:
+                            audio = read_generated_audio(
+                                generated,
+                                request_item_key,
+                                group.get("model"),
+                                " ".join(
+                                    turn["text"] for turn in group_turns
+                                ),
+                                _canonical_json(
+                                    group.get("speaker_voices", {})
+                                ).decode("utf-8"),
+                                "",
+                                None,
+                                provider_turns,
+                                group.get("speaker_voices", {}),
+                            )
+                    if isinstance(cache_key, str) and audio is not None:
+                        verified_group_audio[cache_key] = audio
+                    if isinstance(audio, bytes):
+                        verified_request_keys.add(
+                            _sha256(request_item_key.encode("utf-8"))
+                        )
+                    total_pieces += len(indices)
+                    for index in indices:
+                        item_key = f"speech:{event_id}:{index}"
+                        if audio is not None:
+                            mark_verified(item_key, audio, cache_signature)
+                        else:
+                            fingerprint_item(item_key, None)
+                    if audio is None:
+                        remaining_request_keys.add((
+                            "two-speaker",
+                            cache_key
+                            if isinstance(cache_key, str)
+                            else _sha256(request_item_key.encode("utf-8")),
+                        ))
+                    turn_index = indices[-1] + 1
+                    continue
+
+                turn = turns[turn_index]
+                if not isinstance(turn, dict):
+                    raise BatchProductionError(
+                        "continue_plan_invalid",
+                        "The saved production script cannot be verified safely.",
+                        stage="continue_verification",
+                    )
+                if turn.get("type") == "sfx":
+                    turn_index += 1
+                    continue
+                total_pieces += 1
+                item_key = f"speech:{event_id}:{turn_index}"
+                turn_key = f"{event_id}\0{turn_index}"
+                audio = None
+                reusable_id = reusable.get(turn_key)
+                if reusable_id and isinstance(theme_id, str):
+                    resolved = _safe_asset_audio(
+                        self.library,
+                        reusable_id,
+                        theme_id,
+                        expected_categories={"reusable_speech"},
+                        revision=reusable_revisions.get(turn_key),
+                    )
+                    if resolved is not None:
+                        audio = resolved.get("audio")
+                cache_ref = speech_cache.get(turn_key)
+                if audio is None and isinstance(cache_ref, dict):
+                    cached = self._read_speech_cache(
+                        cache_ref.get("key_sha256"),
+                        expected_master_sha256=cache_ref.get("master_sha256"),
+                        expected_telephone_sha256=cache_ref.get(
+                            "telephone_sha256"
+                        ),
+                    )
+                    if cached is not None:
+                        audio = cached["master"]
+                model = tts_models.get(turn_key)
+                single_cache_key = (
+                    self._speech_cache_key(turn, model)
+                    if isinstance(model, str) and model in TTS_MODELS
+                    else None
+                )
+                if audio is None and single_cache_key:
+                    audio = verified_single_audio.get(single_cache_key)
+                if audio is None and single_cache_key:
+                    cached = self._read_speech_cache(single_cache_key)
+                    if cached is not None:
+                        audio = cached["master"]
+                if audio is None and isinstance(model, str):
+                    direction = _turn_tts_direction(turn)
+                    cache_signature = self._generated_audio_signature(
+                        job,
+                        item_key,
+                        model,
+                        turn.get("text"),
+                        turn.get("voice_id"),
+                        direction,
+                        None,
+                    )
+                    generated = self._read_cache(cache_signature)
+                    if generated is not None:
+                        audio = read_generated_audio(
+                            generated,
+                            item_key,
+                            model,
+                            turn.get("text"),
+                            turn.get("voice_id"),
+                            direction,
+                            None,
+                        )
+                if isinstance(audio, bytes):
+                    if single_cache_key:
+                        verified_single_audio[single_cache_key] = audio
+                    cache_signature = (
+                        self._generated_audio_signature(
+                            job,
+                            item_key,
+                            model,
+                            turn.get("text"),
+                            turn.get("voice_id"),
+                            _turn_tts_direction(turn),
+                            None,
+                        )
+                        if isinstance(model, str)
+                        else None
+                    )
+                    verified_request_keys.add(
+                        _sha256(item_key.encode("utf-8"))
+                    )
+                    mark_verified(item_key, audio, cache_signature)
+                else:
+                    fingerprint_item(item_key, None)
+                    remaining_request_keys.add((
+                        "single-speaker",
+                        single_cache_key or _sha256(item_key.encode("utf-8")),
+                    ))
+                turn_index += 1
+
+        for cue_index, cue in enumerate(descriptor.get("music", [])):
+            if not isinstance(cue, dict) or cue.get("reuse"):
+                continue
+            total_pieces += 1
+            item_key = f"music:{cue_index}"
+            duration = cue.get(
+                "synthesis_duration_seconds",
+                cue.get("duration_seconds"),
+            )
+            cache_ref = _music_cache_reference(
+                descriptor,
+                cue,
+                cue_index,
+            )
+            audio = None
+            key_sha256 = (
+                cache_ref.get("key_sha256")
+                if isinstance(cache_ref, dict)
+                else self._music_cache_key(
+                    cue.get("model"),
+                    cue.get("prompt"),
+                    duration,
+                )
+            )
+            if isinstance(cache_ref, dict):
+                cached = self._read_music_cache(
+                    key_sha256,
+                    model=cue.get("model"),
+                    prompt=cue.get("prompt"),
+                    duration=duration,
+                    expected_content_sha256=cache_ref.get("content_sha256"),
+                )
+                if cached is not None:
+                    audio = cached["audio"]
+            if audio is None:
+                cached = self._read_music_cache(
+                    key_sha256,
+                    model=cue.get("model"),
+                    prompt=cue.get("prompt"),
+                    duration=duration,
+                )
+                if cached is not None:
+                    audio = cached["audio"]
+            cache_signature = self._generated_audio_signature(
+                job,
+                item_key,
+                cue.get("model"),
+                cue.get("prompt"),
+                None,
+                "",
+                duration,
+            )
+            if audio is None:
+                generated = self._read_cache(cache_signature)
+                if generated is not None:
+                    audio = read_generated_audio(
+                        generated,
+                        item_key,
+                        cue.get("model"),
+                        cue.get("prompt"),
+                        None,
+                        "",
+                        duration,
+                    )
+            if isinstance(audio, bytes):
+                verified_request_keys.add(
+                    _sha256(item_key.encode("utf-8"))
+                )
+                mark_verified(item_key, audio, cache_signature)
+            else:
+                fingerprint_item(item_key, None)
+                remaining_request_keys.add(("music", key_sha256))
+
+        if total_pieces != self._item_count(descriptor):
+            raise BatchProductionError(
+                "continue_plan_invalid",
+                "The saved production plan item count changed during verification.",
+                stage="continue_verification",
+            )
+        already_sent = _nonnegative_count(
+            job.get("requests_counted", job.get("requests_started", 0))
+        )
+        minimum_limit = already_sent + len(remaining_request_keys)
+        token_material = {
+            "job_id": job.get("job_id"),
+            "plan_hash": job.get("plan_hash"),
+            "verified_pieces": verified_pieces,
+            "total_pieces": total_pieces,
+            "remaining_requests": len(remaining_request_keys),
+            "fingerprint": sorted(fingerprint),
+        }
+        return {
+            "verified_clips": verified_pieces,
+            "total_clips": total_pieces,
+            "remaining_clips": max(0, total_pieces - verified_pieces),
+            "already_sent": already_sent,
+            "remaining_requests": len(remaining_request_keys),
+            "minimum_request_limit": minimum_limit,
+            "maximum_request_limit": MAX_PROVIDER_REQUESTS,
+            "verified_item_keys": sorted(verified_item_keys),
+            "verified_request_keys": sorted(verified_request_keys),
+            "verified_generated_signatures": sorted(
+                verified_generated_signatures
+            ),
+            "verification_token": _sha256(_canonical_json(token_material)),
+        }
+
+    @staticmethod
+    def _continue_eligible(job):
+        if job.get("dismissed_by_owner") is True:
+            return False
+        status = job.get("status")
+        if status == "billing_uncertain":
+            return True
+        if status == "failed":
+            return job.get("stop_reason_code") in CONTINUABLE_STOP_REASON_CODES
+        if status != "paused":
+            return False
+        stop_reason_code = job.get("stop_reason_code")
+        if (
+            not isinstance(stop_reason_code, str)
+            and job.get("progress_schema_version") != 1
+        ):
+            failures = job.get("failures")
+            latest_failure = (
+                failures[-1]
+                if isinstance(failures, list)
+                and failures
+                and isinstance(failures[-1], dict)
+                else {}
+            )
+            stop_reason_code = latest_failure.get("code")
+        return stop_reason_code in {
+            "worker_interrupted",
+            "orphan_in_flight",
+        }
+
+    def verify_continue_job(self, job_id):
+        job = self._load_job(job_id)
+        if not self._continue_eligible(job) or job.get("mode") != "execute":
+            raise BatchProductionError(
+                "job_not_continuable",
+                "This production job is not an interrupted paid job that can be continued.",
+                stage="continue_verification",
+            )
+        descriptor = self._load_plan(job.get("plan_hash"))
+        verification = self._scratch_continue_verification(job, descriptor)
+        prior = job.get("continued_from_stop")
+        interrupted_item_key = job.get("interrupted_item_key_sha256")
+        if (
+            not isinstance(interrupted_item_key, str)
+            and isinstance(prior, dict)
+        ):
+            interrupted_item_key = prior.get("interrupted_item_key_sha256")
+        interrupted_item_verified = (
+            isinstance(interrupted_item_key, str)
+            and interrupted_item_key in verification["verified_request_keys"]
+        )
+        billing_may_have_occurred = (
+            job.get("billing_may_have_occurred") is True
+            or job.get("status") == "billing_uncertain"
+            or (
+                isinstance(prior, dict)
+                and prior.get("billing_may_have_occurred") is True
+            )
+        )
+        stop_reason_code = (
+            job.get("stop_reason_code")
+            or (prior.get("stop_reason_code") if isinstance(prior, dict) else None)
+        )
+        if (
+            billing_may_have_occurred
+            and interrupted_item_key is not None
+            and not interrupted_item_verified
+        ):
+            billing_acknowledgement = (
+                "One interrupted request may already have been billed by Google, "
+                "even though no usable clip was saved. Continuing will re-request "
+                "that missing clip."
+            )
+        elif billing_may_have_occurred and interrupted_item_verified:
+            billing_acknowledgement = (
+                "The interrupted request may already have been billed. Its audio "
+                "is verified intact on disk, so it will not be requested again; "
+                "only missing clips will be requested."
+            )
+        elif billing_may_have_occurred:
+            billing_acknowledgement = (
+                "An earlier interrupted request may have been billed. Continuing "
+                "will request only audio missing from the fresh disk check."
+            )
+        elif stop_reason_code == "request_limit_reached":
+            billing_acknowledgement = (
+                "The approved limit was reached before the next request was sent. "
+                "Continuing will request only audio missing from the fresh disk check."
+            )
+        elif stop_reason_code == "provider_connection_failed":
+            billing_acknowledgement = (
+                "No provider request was sent. Continuing will request only audio "
+                "missing from the fresh disk check."
+            )
+        elif stop_reason_code == "request_rejected":
+            billing_acknowledgement = (
+                "The provider rejected its request, which is not expected to have "
+                "been billed. Continuing will request only audio missing from the "
+                "fresh disk check."
+            )
+        else:
+            billing_acknowledgement = (
+                "No provider request was recorded in progress when this job "
+                "stopped. Continuing will request only clips missing from the "
+                "fresh disk check."
+            )
+        return {
+            "job_id": job_id,
+            "plan_hash": job.get("plan_hash"),
+            "stop_reason_code": stop_reason_code,
+            "stop_reason_title": job.get("stop_reason_title")
+            or (prior.get("stop_reason_title") if isinstance(prior, dict) else None),
+            "stop_reason_detail": job.get("stop_reason_detail")
+            or (prior.get("stop_reason_detail") if isinstance(prior, dict) else None),
+            "interrupted_item_label": job.get("interrupted_item_label")
+            or "the interrupted audio clip",
+            "billing_may_have_occurred": billing_may_have_occurred,
+            "interrupted_item_verified": interrupted_item_verified,
+            "billing_acknowledgement": billing_acknowledgement,
+            "combine_two_speaker_scenes": descriptor.get(
+                "combine_two_speaker_scenes",
+                descriptor.get("production", {}).get(
+                    "combine_two_speaker_scenes",
+                    False,
+                ),
+            ),
+            **{
+                key: verification[key]
+                for key in (
+                    "verified_clips",
+                    "total_clips",
+                    "remaining_clips",
+                    "already_sent",
+                    "remaining_requests",
+                    "minimum_request_limit",
+                    "maximum_request_limit",
+                    "verification_token",
+                )
+            },
+        }
+
+    def continue_job(
+        self,
+        job_id,
+        *,
+        verification_token,
+        confirm_continue=False,
+        confirm_spend=False,
+        approved_plan_hash=None,
+        hard_request_limit=None,
+    ):
+        if self.options.get("batch_audio_execution_enabled") is not True:
+            raise BatchProductionError(
+                "provider_execution_disabled",
+                "Live provider execution is disabled in this installation.",
+                stage="continue",
+            )
+        if confirm_continue is not True:
+            raise BatchProductionError(
+                "continue_confirmation_required",
+                "Continuing requires explicit confirmation.",
+                stage="continue",
+            )
+        with self._lock:
+            worker_started = False
+            if self._worker and self._worker.is_alive():
+                raise BatchProductionError(
+                    "worker_busy",
+                    "Another production worker is already active.",
+                    stage="continue",
+                )
+            if not _WORKER_GUARD.acquire(blocking=False):
+                raise BatchProductionError(
+                    "worker_busy",
+                    "Another production worker is already active.",
+                    stage="continue",
+                )
+            try:
+                job = self._load_job(job_id)
+                if not self._continue_eligible(job) or job.get("mode") != "execute":
+                    raise BatchProductionError(
+                        "job_not_continuable",
+                        "This production job is not an interrupted paid job that can be continued.",
+                        stage="continue",
+                    )
+                descriptor = self._load_plan(job.get("plan_hash"))
+                expected_combine = descriptor.get(
+                    "combine_two_speaker_scenes",
+                    descriptor.get("production", {}).get(
+                        "combine_two_speaker_scenes",
+                        False,
+                    ),
+                )
+                if (
+                    job.get("combine_two_speaker_scenes", expected_combine)
+                    is not expected_combine
+                ):
+                    raise BatchProductionError(
+                        "combine_setting_changed",
+                        "The saved two-speaker batching choice does not match the approved plan.",
+                        stage="continue",
+                    )
+                if (
+                    confirm_spend is not True
+                    or approved_plan_hash != job.get("plan_hash")
+                    or type(hard_request_limit) is not int
+                ):
+                    raise BatchProductionError(
+                        "spend_approval_required",
+                        "Continue requires renewed explicit approval for the same plan and a cumulative request limit.",
+                        stage="continue",
+                    )
+                verification = self._scratch_continue_verification(
+                    job,
+                    descriptor,
+                )
+                if (
+                    not isinstance(verification_token, str)
+                    or not hmac.compare_digest(
+                        verification_token,
+                        verification["verification_token"],
+                    )
+                ):
+                    raise BatchProductionError(
+                        "continue_verification_stale",
+                        "The verified clips changed after the confirmation was shown. Verify the saved files again before continuing.",
+                        stage="continue_verification",
+                        details={
+                            key: verification[key]
+                            for key in (
+                                "verified_clips",
+                                "total_clips",
+                                "remaining_clips",
+                                "already_sent",
+                                "remaining_requests",
+                                "minimum_request_limit",
+                                "maximum_request_limit",
+                                "verification_token",
+                            )
+                        },
+                    )
+                if not (
+                    verification["minimum_request_limit"]
+                    <= hard_request_limit
+                    <= MAX_PROVIDER_REQUESTS
+                ):
+                    raise BatchProductionError(
+                        "spend_approval_required",
+                        (
+                            "Continue needs a cumulative request limit of at least "
+                            f"{verification['minimum_request_limit']} to finish, "
+                            f"and no more than {MAX_PROVIDER_REQUESTS}."
+                        ),
+                        stage="continue",
+                    )
+                try:
+                    _validate_sound_archive_references(
+                        self.library,
+                        descriptor.get("adventure", {}),
+                        descriptor.get("production", {}),
+                    )
+                except BatchProductionError:
+                    raise
+                old_stop = {
+                    key: job.get(key)
+                    for key in (
+                        "stop_reason_code",
+                        "stop_reason_title",
+                        "stop_reason_detail",
+                        "interrupted_item_label",
+                        "billing_may_have_occurred",
+                        "interrupted_item_key_sha256",
+                    )
+                }
+                job_before_continue = copy.deepcopy(job)
+                job["continued_from_stop"] = old_stop
+                job["completed_item_keys"] = verification["verified_item_keys"]
+                job["completed_items"] = verification["verified_clips"]
+                job["total_items"] = verification["total_clips"]
+                verified_generated = set(
+                    verification.get("verified_generated_signatures", [])
+                )
+                old_items = job.get("items")
+                if isinstance(old_items, dict):
+                    job["items"] = {
+                        key: item
+                        for key, item in old_items.items()
+                        if key in verified_generated
+                    }
+                    job["newly_recorded_items"] = sum(
+                        _nonnegative_count(item.get("story_pieces", 0))
+                        for item in job["items"].values()
+                        if isinstance(item, dict)
+                        and item.get("audio_origin") == "generated"
+                    )
+                job["rate_limited_models"] = {}
+                job.pop("tts_model_status", None)
+                job["hard_request_limit"] = hard_request_limit
+                job["approved_plan_hash"] = job["plan_hash"]
+                job["status"] = "queued"
+                job["stage"] = "queued"
+                job["outcome"] = None
+                job["in_flight"] = None
+                job["next_action"] = "Checking saved recordings on disk..."
+                job["continue_verification"] = {
+                    "verified_clips": verification["verified_clips"],
+                    "total_clips": verification["total_clips"],
+                    "remaining_requests": verification["remaining_requests"],
+                    "already_sent": verification["already_sent"],
+                }
+                for key in (
+                    "stop_reason_code",
+                    "stop_reason_title",
+                    "stop_reason_detail",
+                    "interrupted_item_label",
+                    "billing_may_have_occurred",
+                    "interrupted_item_key_sha256",
+                ):
+                    job.pop(key, None)
+                self._pause_requested.clear()
+                self._cancel_requested.clear()
+                self._save_job(job)
+                self._worker = threading.Thread(
+                    target=self._run_job,
+                    args=(job_id, descriptor),
+                    name=f"audio-batch-{job_id[:8]}",
+                    daemon=True,
+                )
+                try:
+                    self._worker.start()
+                    worker_started = True
+                except Exception:
+                    self._save_job(job_before_continue)
+                    raise BatchProductionError(
+                        "continue_start_failed",
+                        "The verified production worker could not be started.",
+                        stage="continue_start",
+                    ) from None
+                return self._public_job(job, descriptor)
+            except Exception:
+                if not worker_started:
+                    _WORKER_GUARD.release()
+                raise
 
     def get_job(self, job_id):
         if not isinstance(job_id, str) or not re_full_job_id(job_id):
@@ -8709,10 +10114,11 @@ class BatchProducer:
                     stage="resume",
                     next_action="Keep the saved job unchanged and download its production report for review.",
                 )
-            remaining_requests = self._job_work_summary(
+            verification = self._scratch_continue_verification(
                 job,
                 descriptor,
-            )["remaining_items"]
+            )
+            remaining_requests = verification["remaining_requests"]
             minimum_request_limit = used_requests + remaining_requests
             if not minimum_request_limit <= hard_request_limit <= MAX_PROVIDER_REQUESTS:
                 raise BatchProductionError(
@@ -8757,10 +10163,20 @@ class BatchProducer:
             self._cancel_requested.clear()
             job.pop("rate_limited_models", None)
             job.pop("tts_model_status", None)
+            for key in (
+                "stop_reason_code",
+                "stop_reason_title",
+                "stop_reason_detail",
+                "interrupted_item_label",
+                "billing_may_have_occurred",
+                "interrupted_item_key_sha256",
+            ):
+                job.pop(key, None)
             if job.get("mode") == "execute":
                 job["hard_request_limit"] = hard_request_limit
             job["status"] = "queued"
             job["stage"] = "resuming"
+            job["next_action"] = "Checking saved recordings on disk..."
             job["updated_at"] = time.time()
             self._save_job(job)
             self._worker = threading.Thread(
@@ -9901,6 +11317,34 @@ class BatchProducer:
                         failure_code="orphan_in_flight",
                         stage="recovery",
                     )
+                    job["stop_reason_code"] = "orphan_in_flight"
+                    job["stop_reason_title"] = (
+                        "Production stopped while a request was in progress"
+                    )
+                    job["stop_reason_detail"] = (
+                        "Google may have billed the interrupted request, but no usable "
+                        "clip was confirmed. Continuing will verify saved audio and "
+                        "re-request missing clips."
+                    )
+                    job["interrupted_item_label"] = (
+                        "the current music cue"
+                        if (
+                            isinstance(job["in_flight"], dict)
+                            and job["in_flight"].get("item_kind") == "music"
+                        )
+                        else "the current speech recording"
+                    )
+                    item_key_sha256 = (
+                        job["in_flight"].get("item_key_sha256")
+                        if isinstance(job["in_flight"], dict)
+                        else None
+                    )
+                    if (
+                        isinstance(item_key_sha256, str)
+                        and re.fullmatch(r"[a-f0-9]{64}", item_key_sha256)
+                    ):
+                        job["interrupted_item_key_sha256"] = item_key_sha256
+                    job["billing_may_have_occurred"] = True
                     job["status"] = "billing_uncertain"
                     job["stage"] = "recovery"
                     job["in_flight"] = None
@@ -9914,6 +11358,18 @@ class BatchProducer:
                         "retry_possible": False,
                     })
                 elif status in {"queued", "running", "pause_requested"}:
+                    job["stop_reason_code"] = "worker_interrupted"
+                    job["stop_reason_title"] = (
+                        "Production stopped before the next saved checkpoint"
+                    )
+                    job["stop_reason_detail"] = (
+                        "No provider request was recorded as in progress. Saved "
+                        "audio will be checked again before continuing."
+                    )
+                    job["interrupted_item_label"] = (
+                        "the next unverified audio clip"
+                    )
+                    job["billing_may_have_occurred"] = False
                     job["status"] = "paused"
                     job["stage"] = "recovery"
                     job["next_action"] = (
@@ -10023,11 +11479,27 @@ class BatchProducer:
             _WORKER_GUARD.release()
             return
         try:
+            job["status"] = "running"
+            job["stage"] = "saved_recordings"
+            job["next_action"] = "Checking saved recordings on disk..."
+            self._save_job(job)
             _validate_sound_archive_references(
                 self.library,
                 descriptor.get("adventure", {}),
                 descriptor.get("production", {}),
             )
+            verification = self._scratch_continue_verification(
+                job,
+                descriptor,
+            )
+            job["completed_item_keys"] = verification["verified_item_keys"]
+            job["completed_items"] = verification["verified_clips"]
+            job["total_items"] = verification["total_clips"]
+            job["cache_verification"] = {
+                "verified_clips": verification["verified_clips"],
+                "total_clips": verification["total_clips"],
+                "remaining_requests": verification["remaining_requests"],
+            }
             job_provider = self.provider
             if job["mode"] == "execute":
                 job_provider = self._resolve_execute_provider()
@@ -10052,8 +11524,23 @@ class BatchProducer:
                     os.nice(10)
                 except OSError:
                     pass
-            job["status"] = "running"
-            job["stage"] = "speech"
+            job["stage"] = (
+                "provider_synthesis"
+                if verification["remaining_requests"] > 0
+                else "mixing"
+            )
+            job["provider_synthesis_pending"] = (
+                verification["remaining_requests"] > 0
+            )
+            job["next_action"] = (
+                "Recording new audio from Google..."
+                if job["provider_synthesis_pending"]
+                else "Mixing finished scenes and running telephone quality checks..."
+            )
+            job["mix_progress"] = {
+                "scenes_ready": 0,
+                "scenes_total": len(descriptor.get("events", [])),
+            }
             self._save_job(job)
             products = self._render_all(job, descriptor, job_provider)
             job["multi_speaker_diagnostics"] = copy.deepcopy(
@@ -10076,6 +11563,10 @@ class BatchProducer:
             self._save_job(job)
             if job["status"] in TERMINAL_STATES or job["status"] == "paused":
                 return
+            job["provider_synthesis_pending"] = False
+            job["stage"] = "packaging"
+            job["next_action"] = "Packaging finished story..."
+            self._save_job(job)
             package_path = self._build_package(job, descriptor, products)
             job["paths"]["package"] = str(package_path)
             job["package_available"] = True
@@ -10084,6 +11575,7 @@ class BatchProducer:
                 for item in products["quality"].values()
             )
             job["stage"] = "package_import"
+            job["next_action"] = "Packaging finished story..."
             import_result = self._import_package(package_path)
             failed_condition = import_result.get("failed_condition")
             if (
@@ -10247,12 +11739,44 @@ class BatchProducer:
                         "error_type": "OSError",
                         "retry_possible": False,
                     })
+            provider_for_timeout = (
+                job_provider.provider
+                if isinstance(job_provider, AudioProviderClient)
+                else job_provider
+            )
+            job.update(_provider_stop_metadata(
+                primary_error,
+                job,
+                timeout_seconds=getattr(
+                    provider_for_timeout,
+                    "timeout_seconds",
+                    None,
+                ),
+            ))
+            if (
+                not job["billing_may_have_occurred"]
+                and primary_error.code == "provider_connection_failed"
+                and job.get("in_flight") is not None
+                and "hard_request_limit_reached"
+                not in {primary_error.code, error.code}
+            ):
+                job["pre_send_failures"] = (
+                    _nonnegative_count(job.get("pre_send_failures", 0)) + 1
+                )
+                job["requests_counted"] = max(
+                    0,
+                    _nonnegative_count(job.get("requests_started", 0))
+                    - _nonnegative_count(job.get("rate_limit_rejections", 0))
+                    - job["pre_send_failures"],
+                )
             job["in_flight"] = None
             rate_rejections = int(job.get("rate_limit_rejections", 0))
             if rate_rejections:
                 job["requests_counted"] = max(
                     0,
-                    int(job.get("requests_started", 0)) - rate_rejections,
+                    int(job.get("requests_started", 0))
+                    - rate_rejections
+                    - _nonnegative_count(job.get("pre_send_failures", 0)),
                 )
             if primary_error is not error:
                 job.setdefault("failures", []).append({
@@ -10298,6 +11822,15 @@ class BatchProducer:
                 job["outcome"] = "recoverable"
                 job["next_action"] = (
                     "Review the local provider configuration and start a new approved batch if appropriate."
+                )
+            if (
+                job.get("status") in {"billing_uncertain", "failed"}
+                and job.get("stop_reason_code")
+                in CONTINUABLE_STOP_REASON_CODES
+            ):
+                job["next_action"] = (
+                    "Continue Interrupted Production after reviewing the fresh "
+                    "disk verification and approving a cumulative request limit."
                 )
             self._save_job(job)
             self._write_report(job, descriptor)
@@ -10473,8 +12006,12 @@ class BatchProducer:
                 continue
             if self._pause_or_cancel(job):
                 return False
-            if isinstance(cue.get("music_cache"), dict):
-                cache_ref = cue["music_cache"]
+            cache_ref = _music_cache_reference(
+                descriptor,
+                cue,
+                cue_index,
+            )
+            if cache_ref is not None:
                 cached_music = self._read_music_cache(
                     cache_ref.get("key_sha256"),
                     model=cue.get("model"),
@@ -10645,16 +12182,21 @@ class BatchProducer:
             if self._pause_or_cancel(job):
                 return products
             audio = None
+            cache_ref = _music_cache_reference(
+                descriptor,
+                cue,
+                cue_index,
+            )
             if cue.get("reuse"):
                 resolved = _safe_asset_audio(
                     self.library,
                     cue.get("asset_id"),
                     theme_id,
                     expected_categories={"music", "musical_transition"},
+                    revision=cue.get("revision"),
                 )
                 audio = resolved["audio"] if resolved else None
-            elif isinstance(cue.get("music_cache"), dict):
-                cache_ref = cue["music_cache"]
+            elif cache_ref is not None:
                 cached_music = self._read_music_cache(
                     cache_ref.get("key_sha256"),
                     model=cue.get("model"),
@@ -10668,14 +12210,18 @@ class BatchProducer:
                     ),
                 )
                 if cached_music is None:
-                    raise BatchProductionError(
-                        "music_cache_invalid",
-                        "A validated Lyria clip changed or became unavailable after this plan was created.",
-                        stage="audio_resolution",
-                        next_action="Keep the plan and job unchanged; verify local storage and create a fresh network-free plan before approving any new provider requests.",
+                    cached_music = self._read_music_cache(
+                        cache_ref.get("key_sha256"),
+                        model=cue.get("model"),
+                        prompt=cue.get("prompt"),
+                        duration=cue.get(
+                            "synthesis_duration_seconds",
+                            cue.get("duration_seconds"),
+                        ),
                     )
-                audio = cached_music["audio"]
-            else:
+                if cached_music is not None:
+                    audio = cached_music["audio"]
+            if audio is None and not cue.get("reuse"):
                 audio = self._get_or_create_audio(
                     job,
                     descriptor,
@@ -10747,6 +12293,8 @@ class BatchProducer:
             for group in groups
         }
         multi_speaker_audio_by_key = {}
+        scenes_ready = 0
+        scenes_total = len(event_ids)
         for event_id in sorted(
             event_ids,
             key=lambda value: (value.startswith("replay:"), value),
@@ -10766,7 +12314,7 @@ class BatchProducer:
                         for index in group["turn_indices"]
                     ]
                     cache_ref = group.get("speech_cache")
-                    clip_reused = bool(cache_ref)
+                    clip_reused = False
                     audio = None
                     if cache_ref:
                         cached_speech = self._read_speech_cache(
@@ -10779,14 +12327,16 @@ class BatchProducer:
                             ),
                         )
                         if cached_speech is None:
-                            raise BatchProductionError(
-                                "speech_cache_invalid",
-                                "A planned multi-speaker clip changed after the plan was created.",
-                                stage="audio_resolution",
+                            cached_speech = self._read_speech_cache(
+                                cache_ref.get("key_sha256"),
                             )
-                        audio = cached_speech["master"]
-                    else:
-                        cache_key = group["cache_key_sha256"]
+                        if cached_speech is None:
+                            cache_ref = None
+                        else:
+                            audio = cached_speech["master"]
+                            clip_reused = True
+                    cache_key = group["cache_key_sha256"]
+                    if audio is None:
                         audio = multi_speaker_audio_by_key.get(cache_key)
                         if audio is not None:
                             clip_reused = True
@@ -10970,6 +12520,8 @@ class BatchProducer:
                         production,
                     )
                 if not reusable_id:
+                    audio = None
+                if not reusable_id:
                     speech_cache = descriptor.get("speech_cache", {}).get(turn_key)
                     if speech_cache:
                         cache_key = speech_cache.get("key_sha256")
@@ -10989,29 +12541,14 @@ class BatchProducer:
                                 ),
                             )
                             if cached_speech is None:
-                                model = descriptor.get(
-                                    "tts_models", {}
-                                ).get(turn_key)
-                                if (
-                                    speech_cache.get("in_plan_cache_hit")
-                                    is True
-                                    and model
-                                    in job.get("rate_limited_models", {})
-                                ):
-                                    event_missing_speech = True
-                                    turn_index += 1
-                                    continue
-                                raise BatchProductionError(
-                                    "speech_cache_invalid",
-                                    "A previously validated speech clip changed after this plan was created; create a new plan before continuing.",
-                                    stage="audio_resolution",
-                                )
-                            audio = cached_speech["master"]
-                        products["turn_assets"][f"{event_id}:{turn_index}"] = {
-                            "reuse": True,
-                            "speech_cache_key_sha256": speech_cache["key_sha256"],
-                        }
-                    else:
+                                cached_speech = self._read_speech_cache(cache_key)
+                            if cached_speech is not None:
+                                audio = cached_speech["master"]
+                                products["turn_assets"][f"{event_id}:{turn_index}"] = {
+                                    "reuse": True,
+                                    "speech_cache_key_sha256": speech_cache["key_sha256"],
+                                }
+                    if audio is None:
                         model = descriptor.get("tts_models", {}).get(turn_key)
                         if model not in TTS_MODELS:
                             model = self._tts_model_for_turn(turn, production)
@@ -11078,6 +12615,18 @@ class BatchProducer:
                 turn_index += 1
             if event_missing_speech:
                 continue
+            job["stage"] = "mixing"
+            job["provider_synthesis_pending"] = (
+                self._job_work_summary(job, descriptor)["remaining_items"] > 0
+            )
+            job["next_action"] = (
+                "Mixing finished scenes and running telephone quality checks..."
+            )
+            job["mix_progress"] = {
+                "scenes_ready": scenes_ready,
+                "scenes_total": scenes_total,
+            }
+            self._save_job(job)
             mix_production = descriptor["production"]
             ambience = mix_production.get("ambience") or {}
             mix_diagnostics = {}
@@ -11186,9 +12735,18 @@ class BatchProducer:
             }
             if quality.get("status") == "needs_review":
                 job["warning_codes"].append("audio_quality_needs_review")
-            job["stage"] = (
-                f"mix:{job.get('completed_items', 0)}/{total_items}"
+            scenes_ready += 1
+            job["stage"] = "mixing"
+            job["provider_synthesis_pending"] = (
+                self._job_work_summary(job, descriptor)["remaining_items"] > 0
             )
+            job["next_action"] = (
+                "Mixing finished scenes and running telephone quality checks..."
+            )
+            job["mix_progress"] = {
+                "scenes_ready": scenes_ready,
+                "scenes_total": scenes_total,
+            }
             self._save_job(job)
         rate_limited_models = job.get("rate_limited_models", {})
         if isinstance(rate_limited_models, dict) and rate_limited_models:
@@ -11266,6 +12824,16 @@ class BatchProducer:
             job["status"] = "paused"
             job["stage"] = "rate_limited"
             job["outcome"] = "rate_limited"
+            job["stop_reason_code"] = "rate_limited"
+            job["stop_reason_title"] = (
+                "Google paused production after a rate limit"
+            )
+            job["stop_reason_detail"] = (
+                "No automatic retry was made. Wait for the provider limit to reset, "
+                "then resume only with fresh request approval."
+            )
+            job["interrupted_item_label"] = "the next audio request"
+            job["billing_may_have_occurred"] = False
             status_text = "; ".join(
                 f"3.8 {'Flash-Lite' if 'lite' in model else 'Flash'}: "
                 f"{'daily limit reached' if values['status'] == 'rate_limited' else 'available'}, "
@@ -11354,6 +12922,105 @@ class BatchProducer:
             remaining -= interval
         return not self._pause_or_cancel(job)
 
+    @staticmethod
+    def _generated_audio_signature(
+        job,
+        item_key,
+        model,
+        text,
+        voice,
+        direction,
+        duration,
+        multi_speaker_turns=None,
+        multi_speaker_voice_map=None,
+        provider_kind=None,
+    ):
+        provider_kind = provider_kind or (
+            "mock" if job["mode"] == "mock" else "gemini-v1"
+        )
+        signature_fields = {
+            "plan_hash": job["plan_hash"],
+            "provider_kind": provider_kind,
+            "item_key": item_key,
+            "model": model,
+            "text": text,
+            "voice": voice,
+            "direction": direction,
+            "duration": duration,
+        }
+        if multi_speaker_turns is not None:
+            signature_fields.update({
+                "synthesis_kind": "multi_speaker_v1",
+                "speaker_voice_map": multi_speaker_voice_map,
+                "turns": multi_speaker_turns,
+            })
+        return _sha256(_canonical_json(signature_fields))
+
+    def _normalize_speech_audio(self, content):
+        if not isinstance(content, bytes) or not content:
+            raise ValueError("Speech audio is empty.")
+        if content.startswith(b"RIFF"):
+            if not _valid_non_silent_wav_file(
+                content,
+                max_duration=self.library.max_duration_seconds,
+            ):
+                raise ValueError("Speech WAV failed frame or waveform validation.")
+            samples = audio_mixer._read_master_wav(content)
+            normalized = audio_mixer._master_wav_bytes(samples)
+        else:
+            if (
+                len(content) % 2
+                or len(content) <= round(
+                    audio_mixer.MASTER_SAMPLE_RATE * 2 * 0.05
+                )
+            ):
+                raise ValueError("Speech PCM is truncated or too short.")
+            samples = array("h")
+            samples.frombytes(content)
+            if sys.byteorder != "little":
+                samples.byteswap()
+            peak = max(abs(min(samples)), abs(max(samples)))
+            sumprod = getattr(math, "sumprod", None)
+            square_total = (
+                sumprod(samples, samples)
+                if callable(sumprod)
+                else sum(sample * sample for sample in samples)
+            )
+            rms = math.sqrt(
+                square_total / len(samples)
+            )
+            duration = len(samples) / audio_mixer.MASTER_SAMPLE_RATE
+            if (
+                peak <= 1
+                or rms <= 1.0
+                or duration > self.library.max_duration_seconds
+            ):
+                raise ValueError("Speech PCM failed duration or waveform validation.")
+            normalized = _pcm_to_wav(content)
+        if not _valid_non_silent_wav_file(
+            normalized,
+            sample_rate=audio_mixer.MASTER_SAMPLE_RATE,
+            channels=1,
+            max_duration=self.library.max_duration_seconds,
+        ):
+            raise ValueError("Normalized speech WAV failed on-disk validation.")
+        return normalized
+
+    def _normalize_generated_cache(self, content, model, item_key, duration):
+        if model in TTS_MODELS:
+            return self._normalize_speech_audio(content)
+        if model in LYRIA_MODELS:
+            cue_index = int(item_key.rsplit(":", 1)[1])
+            normalized = self._normalize_music(
+                content,
+                "cache",
+                cue_index,
+            )
+            if not self._valid_cached_music_wav(normalized, duration):
+                raise ValueError("Cached music failed audio verification.")
+            return normalized
+        raise ValueError("The generated audio model is unsupported.")
+
     def _get_or_create_audio(
         self,
         job,
@@ -11397,42 +13064,65 @@ class BatchProducer:
                 "The selected audio provider does not support the planned two-speaker request.",
                 stage="provider_setup",
             )
-        signature_fields = {
-            "plan_hash": job["plan_hash"],
-            "provider_kind": provider_kind,
-            "item_key": item_key,
-            "model": model,
-            "text": text,
-            "voice": voice,
-            "direction": direction,
-            "duration": duration,
-        }
-        if multi_speaker_turns is not None:
-            signature_fields.update({
-                "synthesis_kind": "multi_speaker_v1",
-                "speaker_voice_map": multi_speaker_voice_map,
-                "turns": multi_speaker_turns,
-            })
-        signature = _sha256(_canonical_json(signature_fields))
-        if provider_kind == "mock":
-            expected_mock_audio = None
-        elif multi_speaker_turns is not None:
-            expected_mock_audio = self._mock_multi_speaker_audio(
-                multi_speaker_turns,
-                multi_speaker_voice_map,
-                model,
-            )
-        else:
-            expected_mock_audio = self._mock_audio_for(
-                model,
-                text,
-                voice,
-                direction,
-                duration,
-            )
+        signature = self._generated_audio_signature(
+            job,
+            item_key,
+            model,
+            text,
+            voice,
+            direction,
+            duration,
+            multi_speaker_turns,
+            multi_speaker_voice_map,
+        )
+        expected_mock_audio = None
+        mock_audio_checked = False
+
+        def get_expected_mock_audio():
+            nonlocal expected_mock_audio, mock_audio_checked
+            if mock_audio_checked or provider_kind == "mock":
+                return expected_mock_audio
+            mock_audio_checked = True
+            try:
+                if multi_speaker_turns is not None:
+                    mock_audio = self._mock_multi_speaker_audio(
+                        multi_speaker_turns,
+                        multi_speaker_voice_map,
+                        model,
+                    )
+                else:
+                    mock_audio = self._mock_audio_for(
+                        model,
+                        text,
+                        voice,
+                        direction,
+                        duration,
+                    )
+                if mock_audio is not None:
+                    expected_mock_audio = self._normalize_generated_cache(
+                        mock_audio,
+                        model,
+                        item_key,
+                        duration,
+                    )
+            except Exception:
+                self._warn_mock_cache_rejected(job)
+            return expected_mock_audio
+
         cached = self._read_cache(signature)
         if cached is not None:
-            if cached != expected_mock_audio:
+            try:
+                cached = self._normalize_generated_cache(
+                    cached,
+                    model,
+                    item_key,
+                    duration,
+                )
+            except (OSError, ValueError, BatchProductionError, audio_mixer.AudioMixError):
+                cached = None
+                self._warn_generated_cache_rejected(job)
+        if cached is not None:
+            if cached != get_expected_mock_audio():
                 self._cache_generated_speech(
                     job,
                     model,
@@ -11454,13 +13144,37 @@ class BatchProducer:
                 return normalized_music or cached
             self._warn_mock_cache_rejected(job)
         if provider_kind == "gemini-v1":
-            legacy_signature = _sha256(_canonical_json({
-                **signature_fields,
-                "provider_kind": "provider",
-            }))
+            legacy_signature = self._generated_audio_signature(
+                job,
+                item_key,
+                model,
+                text,
+                voice,
+                direction,
+                duration,
+                multi_speaker_turns,
+                multi_speaker_voice_map,
+                provider_kind="provider",
+            )
             legacy_cached = self._read_cache(legacy_signature)
             if legacy_cached is not None:
-                if legacy_cached == expected_mock_audio:
+                try:
+                    legacy_cached = self._normalize_generated_cache(
+                        legacy_cached,
+                        model,
+                        item_key,
+                        duration,
+                    )
+                except (
+                    OSError,
+                    ValueError,
+                    BatchProductionError,
+                    audio_mixer.AudioMixError,
+                ):
+                    legacy_cached = None
+                    self._warn_generated_cache_rejected(job)
+            if legacy_cached is not None:
+                if legacy_cached == get_expected_mock_audio():
                     self._warn_mock_cache_rejected(job)
                 else:
                     self._cache_generated_speech(
@@ -11519,8 +13233,12 @@ class BatchProducer:
         job["in_flight"] = {
             "item_key_sha256": _sha256(item_key.encode("utf-8")),
             "model": model,
+            "item_kind": "music" if model in LYRIA_MODELS else "speech",
             "started_at": time.time(),
         }
+        job["stage"] = "provider_synthesis"
+        job["provider_synthesis_pending"] = True
+        job["next_action"] = "Recording new audio from Google..."
         if job["mode"] == "execute":
             if job.get("approved_plan_hash") != job.get("plan_hash"):
                 job["in_flight"] = None
@@ -11610,6 +13328,29 @@ class BatchProducer:
                 "The provider returned no complete audio content.",
                 code="incomplete_stream",
             )
+        try:
+            if model in TTS_MODELS:
+                result = self._normalize_speech_audio(result)
+            else:
+                cue_index = int(item_key.rsplit(":", 1)[1])
+                result = self._normalize_music(
+                    result,
+                    job["job_id"],
+                    cue_index,
+                )
+                if not self._valid_cached_music_wav(result, duration):
+                    raise ValueError("Music failed decoded waveform verification.")
+        except (
+            OSError,
+            ValueError,
+            BatchProductionError,
+            audio_mixer.AudioMixError,
+            subprocess.TimeoutExpired,
+        ):
+            raise BillingUncertainTimeoutError(
+                "Google returned audio that failed full on-disk audio validation; do not retry automatically.",
+                code="invalid_audio",
+            ) from None
         if model in TTS_MODELS:
             call_summary = job.setdefault(
                 "speech_call_summary",
@@ -11641,6 +13382,12 @@ class BatchProducer:
             job.setdefault("items", {})[signature] = {
                 "content_sha256": _sha256(cache_key),
                 "status": "completed",
+                "audio_origin": "generated",
+                "story_pieces": (
+                    len(multi_speaker_turns)
+                    if multi_speaker_turns is not None
+                    else 1
+                ),
             }
             self._save_job(job)
         except (OSError, RuntimeError, ValueError):
@@ -11696,6 +13443,12 @@ class BatchProducer:
         if warning not in job.setdefault("warning_codes", []):
             job["warning_codes"].append(warning)
 
+    @staticmethod
+    def _warn_generated_cache_rejected(job):
+        warning = "generated_audio_cache_rejected"
+        if warning not in job.setdefault("warning_codes", []):
+            job["warning_codes"].append(warning)
+
     def _read_cache(self, signature):
         index_path = self.cache_root / f"{signature}.json"
         try:
@@ -11731,6 +13484,9 @@ class BatchProducer:
             or not 1 <= duration <= 180
         ):
             return False
+        maximum_duration = _music_max_duration(duration)
+        if not _valid_non_silent_wav_file(content, max_duration=maximum_duration):
+            return False
         try:
             with wave.open(io.BytesIO(content), "rb") as wav_file:
                 channels = wav_file.getnchannels()
@@ -11743,8 +13499,8 @@ class BatchProducer:
                     or sample_width != 2
                     or not 8000 <= sample_rate <= 96000
                     or frames <= 0
-                    or frames > sample_rate * (duration + 2)
-                    or len(content) > sample_rate * 2 * channels * (duration + 2) + 64 * 1024
+                    or frames > sample_rate * maximum_duration
+                    or len(content) > sample_rate * 2 * channels * maximum_duration + 64 * 1024
                     or len(wav_file.readframes(frames)) != frames * channels * sample_width
                 ):
                     return False
@@ -11799,7 +13555,9 @@ class BatchProducer:
             return None
         manifest_path = self.music_cache_root / f"{key_sha256}.json"
         audio_path = self.music_cache_root / f"{key_sha256}.wav"
-        maximum_bytes = int(96000 * 2 * 2 * (duration + 2) + 64 * 1024)
+        maximum_bytes = int(
+            96000 * 2 * 2 * _music_max_duration(duration) + 64 * 1024
+        )
         signature = self._cache_file_signature((manifest_path, audio_path))
         if signature is None or signature[-1][3] > maximum_bytes:
             return None
@@ -11897,7 +13655,17 @@ class BatchProducer:
             raise ValueError("The normalized Lyria clip failed cache validation.")
         audio_path = self.music_cache_root / f"{key_sha256}.wav"
         digest = _sha256(content)
-        _atomic_write(audio_path, content)
+        _atomic_write_verified(
+            audio_path,
+            content,
+            lambda temporary: (
+                _valid_non_silent_wav_file(
+                    temporary,
+                    max_duration=_music_max_duration(duration),
+                )
+                and _sha256(temporary.read_bytes()) == digest
+            ),
+        )
         _atomic_write(
             self.music_cache_root / f"{key_sha256}.json",
             _canonical_json({
@@ -11952,11 +13720,31 @@ class BatchProducer:
             return None
 
     def _cache_content(self, content):
+        if not isinstance(content, bytes) or not _valid_non_silent_wav_file(content):
+            raise ValueError("Generated audio failed cache validation.")
         digest = _sha256(content)
         path = self.cache_root / f"{digest}.audio"
-        if not path.exists():
-            _atomic_write(path, content)
-        return path.read_bytes()
+        existing = None
+        try:
+            existing = path.read_bytes()
+        except OSError:
+            pass
+        if (
+            existing is None
+            or _sha256(existing) != digest
+        ):
+            _atomic_write_verified(
+                path,
+                content,
+                lambda temporary: (
+                    _valid_non_silent_wav_file(temporary)
+                    and _sha256(temporary.read_bytes()) == digest
+                ),
+            )
+        saved = path.read_bytes()
+        if _sha256(saved) != digest:
+            raise OSError("The saved generated-audio cache failed verification.")
+        return saved
 
     @staticmethod
     def _speech_cache_key(turn, model):
@@ -12131,6 +13919,13 @@ class BatchProducer:
         return result
 
     def _valid_cached_master_wav(self, content):
+        if not _valid_non_silent_wav_file(
+            content,
+            sample_rate=audio_mixer.MASTER_SAMPLE_RATE,
+            channels=1,
+            max_duration=self.library.max_duration_seconds,
+        ):
+            return False
         try:
             with wave.open(io.BytesIO(content), "rb") as wav_file:
                 return (
@@ -12147,6 +13942,13 @@ class BatchProducer:
             return False
 
     def _valid_cached_speech_wav(self, content):
+        if not _valid_non_silent_wav_file(
+            content,
+            sample_rate=8000,
+            channels=1,
+            max_duration=self.library.max_duration_seconds,
+        ):
+            return False
         try:
             with wave.open(io.BytesIO(content), "rb") as wav_file:
                 if (
@@ -12203,8 +14005,27 @@ class BatchProducer:
                 self.speech_cache_root / f"{key_sha256}.telephone.wav"
             )
             manifest_path = self.speech_cache_root / f"{key_sha256}.json"
-            _atomic_write(master_path, master)
-            _atomic_write(telephone_path, telephone)
+            _atomic_write_verified(
+                master_path,
+                master,
+                lambda temporary: self._valid_cached_master_wav(
+                    temporary.read_bytes()
+                ),
+            )
+            try:
+                _atomic_write_verified(
+                    telephone_path,
+                    telephone,
+                    lambda temporary: self._valid_cached_speech_wav(
+                        temporary.read_bytes()
+                    ),
+                )
+            except Exception:
+                try:
+                    master_path.unlink()
+                except OSError:
+                    pass
+                raise
             _atomic_write(
                 manifest_path,
                 _canonical_json({
@@ -13068,6 +14889,30 @@ class BatchProducer:
             f"Next action: {job.get('next_action') or 'Review the local result.'}",
             "",
         ]
+        if (
+            job.get("status")
+            in {"billing_uncertain", "failed", "permanent_failure", "paused"}
+            and isinstance(job.get("stop_reason_title"), str)
+        ):
+            lines.extend([
+                f"Why production stopped: {job['stop_reason_title']}",
+                (
+                    f"Details: {job['stop_reason_detail']}"
+                    if isinstance(job.get("stop_reason_detail"), str)
+                    else "Details: unavailable."
+                ),
+                (
+                    f"Interrupted item: {job['interrupted_item_label']}"
+                    if isinstance(job.get("interrupted_item_label"), str)
+                    else "Interrupted item: unavailable."
+                ),
+                (
+                    "The request may have been billed."
+                    if job.get("billing_may_have_occurred") is True
+                    else "The request is not expected to have been billed."
+                ),
+                "",
+            ])
         revision_resolution = job.get("package_revision_resolution")
         if isinstance(revision_resolution, dict):
             lines.append(

@@ -607,6 +607,253 @@ for (const test of [
             r"\.review-bulk-message\s*\{[^}]*overflow-wrap:\s*anywhere",
         )
 
+    def test_production_continue_and_android_repair_layout_are_plain_english(self):
+        progress = _function_source("batchProgressMessage")
+        continue_dialog = _function_source("showContinueBatchDialog")
+        verify_continue = _function_source("verifyAndContinueBatchJob")
+        self.assertIn("Waiting to start...", progress)
+        self.assertIn("Step 1 of 3: Checking saved recordings", progress)
+        self.assertIn("Step 2 of 3: Recording new audio from Google", progress)
+        self.assertIn("Step 3 of 3: Mixing finished scenes & packaging", progress)
+        self.assertIn("continue-verification", verify_continue)
+        self.assertEqual(continue_dialog.count("setDialog({"), 1)
+        self.assertIn("billing_acknowledgement", continue_dialog)
+        self.assertIn("verified_clips", continue_dialog)
+        self.assertIn("remaining requests needed to finish", continue_dialog)
+        self.assertIn("maximum_request_limit", continue_dialog)
+        self.assertIn("verification_token", continue_dialog)
+        self.assertIn("hard_request_limit", continue_dialog)
+        self.assertIn('scrollableConfirmation: true', continue_dialog)
+        self.assertIn('limit.value.trim() === ""', continue_dialog)
+
+        self.assertIn("ambience-repair-asset-id", JAVASCRIPT)
+        self.assertIn("ambience-repair-report-name", JAVASCRIPT)
+        self.assertRegex(
+            STYLESHEET,
+            r"\.ambience-repair-preview,\s*"
+            r"\.ambience-repair-preview \.review-item-card\s*\{"
+            r"[^}]*min-width:\s*0[^}]*max-width:\s*100%",
+        )
+        for selector in (
+            r"\.ambience-repair-asset-id,\s*"
+            r"\.ambience-repair-report-name\s*\{",
+            r"\.ambience-repair-notice\s*\{",
+        ):
+            self.assertRegex(STYLESHEET, selector)
+        wrapping = re.search(
+            r"\.ambience-repair-asset-id,\s*"
+            r"\.ambience-repair-report-name\s*\{([^}]*)\}",
+            STYLESHEET,
+        )
+        self.assertIsNotNone(wrapping)
+        for property_name in (
+            "min-width: 0",
+            "max-width: 100%",
+            "overflow-wrap: anywhere",
+            "word-break: break-word",
+        ):
+            self.assertIn(property_name, wrapping.group(1))
+        self.assertRegex(
+            STYLESHEET,
+            r"\.application-dialog\[open\]\.scrollable-confirmation-dialog,\s*"
+            r"\.application-dialog\[open\]\.repair-confirmation-dialog\s*\{"
+            r"[^}]*max-height:\s*min\(88dvh,\s*88vh\)[^}]*overflow:\s*hidden",
+        )
+        self.assertRegex(
+            STYLESHEET,
+            r"\.dialog-frame\s*\{[^}]*display:\s*flex[^}]*"
+            r"flex-direction:\s*column",
+        )
+        self.assertRegex(
+            STYLESHEET,
+            r"\.application-dialog\[open\]\.scrollable-confirmation-dialog "
+            r"\.dialog-content,\s*\.application-dialog\[open\]"
+            r"\.repair-confirmation-dialog \.dialog-content\s*\{"
+            r"[^}]*min-height:\s*0[^}]*"
+            r"flex:\s*1 1 auto[^}]*overflow-y:\s*auto[^}]*"
+            r"-webkit-overflow-scrolling:\s*touch",
+        )
+        self.assertRegex(
+            STYLESHEET,
+            r"\.application-dialog\[open\]\.scrollable-confirmation-dialog "
+            r"\.dialog-actions,\s*\.application-dialog\[open\]"
+            r"\.scrollable-confirmation-dialog \.dialog-actions \.button,\s*"
+            r"\.application-dialog\[open\]\.repair-confirmation-dialog "
+            r"\.dialog-actions[^}]*flex-shrink:\s*0",
+        )
+        self.assertIn(".continue-dialog-content { display: grid; gap: 8px; }", STYLESHEET)
+        self.assertIn(".surface-card {", STYLESHEET)
+        self.assertRegex(
+            STYLESHEET,
+            r"\.ambience-repair-report-name\s*\{[^}]*"
+            r"display:\s*inline[^}]*white-space:\s*normal",
+        )
+        self.assertIn("dialog:not([open]) { display: none; }", STYLESHEET)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
+    def test_continue_dialog_dom_flow_handles_empty_limits_and_stale_tokens(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+class Element {
+  constructor(tag, className = "", text = "") {
+    this.tagName = tag;
+    this.className = className;
+    this.textContent = text;
+    this.children = [];
+    this.attributes = {};
+    this.listeners = {};
+    this.dataset = {};
+    this.classList = {
+      values: new Set(),
+      toggle: (name, enabled) => {
+        if (enabled) this.classList.values.add(name);
+        else this.classList.values.delete(name);
+      },
+    };
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.open = false;
+  }
+  append(...items) { this.children.push(...items); }
+  replaceChildren(...items) { this.children = items; }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  removeAttribute(name) { delete this.attributes[name]; }
+  addEventListener(name, listener) { this.listeners[name] = listener; }
+  querySelector(selector) {
+    return walk(this).find((element) => element.className === selector.slice(1));
+  }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+}
+function walk(element) {
+  return [element, ...element.children.flatMap((child) => walk(child))];
+}
+const dialog = new Element("dialog");
+const dialogIcon = new Element("div");
+const dialogTitle = new Element("h2");
+const dialogContent = new Element("div");
+const dialogActions = new Element("div");
+dialog.append(dialogIcon, dialogTitle, dialogContent, dialogActions);
+const verification = {
+  job_id: "a".repeat(32),
+  plan_hash: "b".repeat(64),
+  verification_token: "c".repeat(64),
+  verified_clips: 3,
+  total_clips: 3,
+  remaining_requests: 0,
+  already_sent: 0,
+  minimum_request_limit: 0,
+  maximum_request_limit: 250,
+  billing_may_have_occurred: true,
+  billing_acknowledgement: "The interrupted request may already have been billed.",
+};
+let apiCall = async () => { throw new Error("409 continue_verification_stale"); };
+let renderSawBusy = null;
+let savedJob = null;
+const context = {
+  dialog,
+  dialogIcon,
+  dialogTitle,
+  dialogContent,
+  dialogActions,
+  currentPage: "production",
+  batchBusy: false,
+  node: (tag, className = "", text = "") => new Element(tag, className, text),
+  svgIcon: () => new Element("svg"),
+  button: (label, className, action, options = {}) => {
+    const element = new Element("button", className, label);
+    element.action = action;
+    element.id = options.id || "";
+    element.disabled = Boolean(options.disabled);
+    return element;
+  },
+  document: {
+    getElementById: (id) => walk(dialog).find((element) => element.id === id) || null,
+  },
+  api: (...args) => apiCall(...args),
+  rememberBatchJob: (job) => { savedJob = job; },
+  scheduleBatchProgress: () => {},
+  renderProduction: () => { renderSawBusy = context.batchBusy; },
+  formatErrorForDisplay: (error) => error.message,
+};
+vm.createContext(context);
+vm.runInContext([
+  __BATCH_SAFE_COUNT__,
+  __SET_DIALOG__,
+  __SHOW_DIALOG_ERROR__,
+  __SHOW_CONTINUE__,
+].join("\n"), context, { timeout: 1000 });
+context.showContinueBatchDialog(verification);
+const elements = walk(dialog);
+const limit = elements.find((element) => element.id === "continue-request-limit");
+const approval = elements.find((element) => element.id === "continue-spend-approval");
+const continueButton = elements.find((element) => element.id === "confirm-batch-continue");
+assert.ok(limit && approval && continueButton);
+assert.equal(limit.min, "0");
+assert.equal(limit.max, "250");
+assert.match(
+  elements.map((element) => element.textContent).join(" "),
+  /3 of 3 clips verified intact on disk/,
+);
+assert.match(
+  elements.map((element) => element.textContent).join(" "),
+  /may already have been billed by Google/,
+);
+assert.ok(dialog.classList.values.has("scrollable-confirmation-dialog"));
+approval.checked = true;
+limit.value = "";
+limit.listeners.input();
+approval.listeners.change();
+assert.equal(continueButton.disabled, true);
+limit.value = "0";
+limit.listeners.input();
+assert.equal(continueButton.disabled, false);
+(async () => {
+  await continueButton.action({ currentTarget: continueButton });
+  assert.match(
+    walk(dialog).map((element) => element.textContent).join(" "),
+    /409 continue_verification_stale/,
+  );
+  assert.equal(continueButton.disabled, false);
+  apiCall = async (path, options) => {
+    assert.equal(path, `api/batch-production/jobs/${verification.job_id}/continue`);
+    assert.equal(options.method, "POST");
+    const payload = JSON.parse(options.body);
+    assert.equal(payload.hard_request_limit, 0);
+    assert.equal(payload.confirm_continue, true);
+    assert.equal(payload.confirm_spend, true);
+    return { job_id: verification.job_id, status: "queued" };
+  };
+  await continueButton.action({ currentTarget: continueButton });
+  assert.equal(savedJob.status, "queued");
+  assert.equal(renderSawBusy, false);
+  assert.equal(dialog.open, false);
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        for marker, function in (
+            ("__BATCH_SAFE_COUNT__", _function_source("batchSafeCount")),
+            ("__SET_DIALOG__", _function_source("setDialog")),
+            ("__SHOW_DIALOG_ERROR__", _function_source("showDialogError")),
+            ("__SHOW_CONTINUE__", _function_source("showContinueBatchDialog")),
+        ):
+            source = source.replace(marker, json.dumps(function))
+        with tempfile.TemporaryDirectory(prefix="boomyers-continue-dialog-") as directory:
+            script_path = Path(directory) / "continue-dialog.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
     def test_sound_archive_exports_render_copyable_dialog_controls_in_node(self):
         source = r"""
@@ -1001,9 +1248,11 @@ for (const source of [
         self.assertIn("Recent story job", story)
         self.assertIn("View Review Report", story)
         self.assertIn("viewJsonReport", story)
-        self.assertIn("Remaining work", story)
-        self.assertIn("Completed / cached", story)
-        self.assertIn("Requests used", story)
+        self.assertIn("Paid requests sent", story)
+        self.assertIn("Story pieces ready", story)
+        self.assertIn("batchJob.story_piece_helper_note", story)
+        self.assertIn("Continue Interrupted Production", story)
+        self.assertIn("Mixing scenes:", JAVASCRIPT)
         self.assertIn("Import Saved Package", story)
         self.assertIn("More Tools & Exports", production)
         self.assertIn("Export Adventure & Puzzle History (JSON)", production)
@@ -2466,7 +2715,8 @@ vm.runInContext(__DOWNLOAD_LINK__, context);
             JAVASCRIPT,
         )
         self.assertIn("batchJob.failure_summary", render_batch)
-        self.assertIn('"Remaining work"', render_batch)
+        self.assertIn('"Paid requests sent"', render_batch)
+        self.assertIn('"Story pieces ready"', render_batch)
         self.assertIn("job.adventure_title || job.adventure_id || job.package_id", render_batch)
         self.assertNotRegex(
             JAVASCRIPT,
@@ -2738,6 +2988,7 @@ function walk(element) {
 const failed = {
   job_id: "11111111111111111111111111111111",
   status: "billing_uncertain",
+  continue_available: true,
   adventure_id: "re_arklay_quarantine_line",
   failure_summary: "The provider request timed out before its result could be confirmed. It may have been billed. Do not repeat it; check provider billing before starting a new plan.",
   completed_items: 87,
@@ -2751,6 +3002,7 @@ const failed = {
 const review = {
   job_id: "22222222222222222222222222222222",
   status: "paused",
+  continue_available: true,
   adventure_title: "The Arklay Quarantine Line",
   completed_items: 87,
   total_items: 98,
@@ -2764,6 +3016,16 @@ const review = {
   requests_counted: 62,
   requests_started: 62,
   max_provider_requests: 73,
+  progress_message: "Step 3 of 3: Mixing finished scenes & packaging · Mixing scenes: 24 of 57 ready",
+  paid_requests_sent: 42,
+  approved_billable_requests: 89,
+  story_pieces_ready: 120,
+  story_pieces_total: 208,
+  story_pieces_newly_recorded: 61,
+  story_pieces_cached: 59,
+  story_pieces_remaining: 88,
+  story_piece_breakdown_available: true,
+  story_piece_helper_note: "Story pieces count every individual line, cached replay, and two-speaker scene line; grouped two-speaker lines can use one paid request.",
   remaining_items: 11,
   remaining_speech_items: 1,
   remaining_music_items: 10,
@@ -2783,7 +3045,12 @@ const context = {
   batchAdventureFile: null,
   batchProductionFile: null,
   batchAudioScriptFile: null,
-  batchPlan: null,
+  batchPlan: {
+    plan_hash: "a".repeat(64),
+    request_count: 11,
+    event_count: 10,
+    model_counts: {},
+  },
   batchJob: failed,
   batchRecentJobs: [failed, review],
   batchMode: "offline-assets",
@@ -2796,6 +3063,7 @@ const context = {
   batchPollingTimer: null,
   currentPage: "production",
   importSavedPackage: () => {},
+  verifyAndContinueBatchJob: () => {},
   node: (tag, className = "", text = "") => new Element(tag, className, text),
   card: (title) => new Element("section", "surface-card", title),
   batchJsonPicker: (title) => new Element("label", "file-picker", title),
@@ -2837,13 +3105,32 @@ const reportActionRow = __REPORT_ACTION_ROW__;
 const batchRemainingWorkText = __BATCH_REMAINING_WORK_TEXT__;
 const batchResumeRequestBudget = __BATCH_RESUME_REQUEST_BUDGET__;
 const batchCompletedWorkText = __BATCH_COMPLETED_WORK_TEXT__;
+const batchSafeCount = __BATCH_SAFE_COUNT__;
+const batchProgressMessage = __BATCH_PROGRESS_MESSAGE__;
+const batchJobStatusText = __BATCH_JOB_STATUS_TEXT__;
 const selectedBatchMode = __SELECTED_BATCH_MODE__;
 const renderBatch = __RENDER_BATCH__;
 const viewJsonReport = __VIEW_JSON_REPORT__;
-vm.runInContext(`${voiceReuseModePicker}\n${reportActionRow}\n${batchRemainingWorkText}\n${batchResumeRequestBudget}\n${batchCompletedWorkText}\n${selectedBatchMode}\n${viewJsonReport}\n${renderBatch}\nrenderBatchProduction();`, context, { timeout: 1000 });
+vm.runInContext(`${voiceReuseModePicker}\n${reportActionRow}\n${batchRemainingWorkText}\n${batchResumeRequestBudget}\n${batchCompletedWorkText}\n${batchSafeCount}\n${batchProgressMessage}\n${batchJobStatusText}\n${selectedBatchMode}\n${viewJsonReport}\n${renderBatch}\nrenderBatchProduction();`, context, { timeout: 1000 });
 assert.ok(walk(app).some((element) =>
   element.textContent === failed.failure_summary
 ));
+const legacyElements = walk(app);
+assert.equal(legacyElements.some((element) =>
+  element.textContent === "Start Story Production"
+), false);
+assert.equal(legacyElements.some((element) =>
+  element.textContent === "Resume Story Production"
+), false);
+assert.ok(legacyElements.some((element) =>
+  element.textContent === "Paid requests sent 0 / 0"
+));
+assert.ok(legacyElements.some((element) =>
+  element.textContent === "Story pieces ready 87 / 98 ready"
+));
+assert.equal(legacyElements.some((element) =>
+  /NaN|undefined/.test(element.textContent)
+), false);
 assert.equal(selectors[0].label, "Recent story job");
 selectors[0].open();
 assert.equal(openedChoices.title, "Recent story job");
@@ -2853,17 +3140,32 @@ assert.deepEqual(choices.map((choice) => choice.label), [
   "The Arklay Quarantine Line",
 ]);
 assert.deepEqual(choices.map((choice) => choice.meta), [
-  "billing_uncertain · 87 / 98",
-  "paused · 87 / 98",
+  "Stopped; provider result may be uncertain · 87 / 98",
+  "Safely paused · 120 / 208",
 ]);
 assert.equal(context.batchJob.job_id, review.job_id);
 const elements = walk(app);
 assert.ok(elements.some((element) =>
-  element.textContent === "Remaining work 11 remaining (1 speech · 10 music)"
+  element.textContent === "Paid requests sent 42 / 89"
 ));
 assert.ok(elements.some((element) =>
-  element.textContent === "Completed / cached 87 completed · 3 cached"
+  element.textContent === "Story pieces ready 120 / 208 ready · 61 newly recorded · 59 cached · 88 remaining"
 ));
+assert.ok(elements.some((element) =>
+  element.textContent.includes("Production is safely paused between items.")
+));
+assert.ok(elements.some((element) =>
+  element.textContent === "Continue Interrupted Production"
+));
+assert.equal(elements.some((element) =>
+  element.textContent === "Resume Story Production"
+), false);
+assert.equal(elements.some((element) =>
+  element.textContent.includes("mix:24/57")
+), false);
+assert.equal(elements.some((element) =>
+  /NaN|undefined/.test(element.textContent)
+), false);
 assert.ok(elements.some((element) => element.textContent === review.import_summary));
 assert.ok(elements.some((element) =>
   element.tagName === "button" && element.textContent === "View Report"
@@ -2883,7 +3185,9 @@ assert.ok(links.some((link) =>
   link.textContent === "Download Prepared Package"
   && link.href === review.package_endpoint
 ));
-let visible = elements;
+context.batchJob = { ...review, continue_available: false };
+context.renderProduction();
+let visible = walk(app);
 assert.ok(visible.some((element) =>
   element.textContent === "Reusable Operator phrases are locked for this saved job. Check a new story to change this choice."
 ));
@@ -2965,6 +3269,18 @@ assert.equal(links.slice(previousLinkCount).some((link) =>
             json.dumps(_function_source("batchCompletedWorkText")),
         )
         source = source.replace(
+            "__BATCH_SAFE_COUNT__",
+            json.dumps(_function_source("batchSafeCount")),
+        )
+        source = source.replace(
+            "__BATCH_PROGRESS_MESSAGE__",
+            json.dumps(_function_source("batchProgressMessage")),
+        )
+        source = source.replace(
+            "__BATCH_JOB_STATUS_TEXT__",
+            json.dumps(_function_source("batchJobStatusText")),
+        )
+        source = source.replace(
             "__SELECTED_BATCH_MODE__",
             json.dumps(_function_source("selectedBatchMode")),
         )
@@ -3003,6 +3319,7 @@ class Element {
     this.style = {};
     this.dataset = {};
     this.open = false;
+    this.classList = { toggle() {} };
   }
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children = items; }
