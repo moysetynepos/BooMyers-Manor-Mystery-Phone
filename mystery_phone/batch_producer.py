@@ -9035,16 +9035,17 @@ class BatchProducer:
         manifest_path = revision_root / "manifest.json"
         manifest_bytes = manifest_path.read_bytes()
         manifest_sha256 = _sha256(manifest_bytes)
-        if (
+        expected_manifest_sha256 = (
             revision_info.get("installed_manifest_sha256")
-            != manifest_sha256
-        ):
+            or revision_info.get("file_hashes", {}).get("manifest.json")
+        )
+        if expected_manifest_sha256 != manifest_sha256:
             raise BatchProductionError(
                 "ambience_repair_manifest_mismatch",
                 "The installed manifest does not match the registry revision pin.",
                 stage="ambience_repair_preview",
                 details={
-                    "expected": revision_info.get("installed_manifest_sha256"),
+                    "expected": expected_manifest_sha256,
                     "actual": manifest_sha256,
                 },
                 next_action="Restore the installed adventure from a verified package backup before repairing it.",
@@ -9090,7 +9091,8 @@ class BatchProducer:
                     and (
                         not isinstance(duration_seconds, (int, float))
                         or not math.isfinite(duration_seconds)
-                        or not 0.01 <= duration_seconds <= 30
+                        or not 0.01 <= duration_seconds
+                        <= audio_mixer.MAX_AUTHORED_EVENT_DURATION_SECONDS
                     )
                 )
                 or isinstance(gain_db, bool)
@@ -9157,13 +9159,13 @@ class BatchProducer:
                     },
                     next_action="Open The Sound Archive, repair or enable this exact revision, and run the dry-run preview again.",
                 )
-            resolved = _safe_asset_audio(
-                self.library,
-                asset_id,
-                record.get("theme_id", ""),
-                revision=asset_revision,
-            )
-            if not resolved:
+            try:
+                audio = self.library.read_audio(
+                    asset_id,
+                    kind="telephone",
+                    revision=asset_revision,
+                )
+            except (OSError, audio_library.AudioLibraryError) as error:
                 raise BatchProductionError(
                     "ambience_repair_asset_unavailable",
                     f"Sound Archive asset {asset_id} revision {asset_revision} could not be read.",
@@ -9171,10 +9173,10 @@ class BatchProducer:
                     details={
                         "asset_id": asset_id,
                         "revision": asset_revision,
+                        "exception_type": type(error).__name__,
                     },
                     next_action="Open The Sound Archive and verify that both local recording files are available.",
-                )
-            audio = resolved["audio"]
+                ) from error
             normalized_cue = {
                 "audio": audio,
                 "asset_id": asset_id,
@@ -9344,13 +9346,6 @@ class BatchProducer:
                         "Do not layer the event again. Restore a version with ambience explicitly removed, then confirm that in the preview."
                     ),
                 )
-            if marker_mixed and not confirmed_unmixed:
-                raise BatchProductionError(
-                    "ambience_repair_unmix_confirmation_required",
-                    f"Event {event_id} was changed after an earlier repair; confirm it was explicitly unmixed before continuing.",
-                    stage="ambience_repair_preview",
-                    details={"event_id": event_id},
-                )
             event_previews.append({
                 "event_id": event_id,
                 "file": filename,
@@ -9515,7 +9510,7 @@ class BatchProducer:
                     "The installed prepared-adventure store is unavailable.",
                     stage="ambience_repair_execute",
                 )
-            with self.library._lock:
+            with self.store._locked(), self.library._lock:
                 prepared = self._prepare_installed_ambience_repair(
                     adventure_id,
                     revision,
@@ -11048,8 +11043,6 @@ class BatchProducer:
                         products["turn_assets"][f"{event_id}:{turn_index}"] = {
                             "reuse": False,
                         }
-                if isinstance(audio, bytes) and not audio.startswith(b"RIFF"):
-                    audio = _pcm_to_wav(audio)
                 rendered_model = descriptor.get(
                     "tts_models", {}
                 ).get(turn_key)
@@ -11058,9 +11051,12 @@ class BatchProducer:
                         turn,
                         production,
                     )
-                products["single_speech_audio_by_key"][
-                    self._speech_cache_key(turn, rendered_model)
-                ] = audio
+                if isinstance(audio, bytes) and not audio.startswith(b"RIFF"):
+                    audio = _pcm_to_wav(audio)
+                if not reusable_id:
+                    products["single_speech_audio_by_key"][
+                        self._speech_cache_key(turn, rendered_model)
+                    ] = audio
                 rendered_speakers.append({
                     "speaker_id": turn.get("speaker_id", ""),
                     "voice_id": turn.get("voice_id", ""),

@@ -725,7 +725,7 @@ class BatchProducerTests(unittest.TestCase):
             audio_library._offline_foley_metadata(variant),
         )
 
-    def _install_ambience_repair_fixture(self):
+    def _install_ambience_repair_fixture(self, peak_dbfs=None):
         package_path = self.root / "ambience-repair-source.zip"
         with zipfile.ZipFile(self.source_package) as source:
             files = {
@@ -737,6 +737,10 @@ class BatchProducerTests(unittest.TestCase):
             int(3000 * math.sin(2 * math.pi * 440 * index / 8000))
             for index in range(frames)
         ]
+        if peak_dbfs is not None:
+            samples[0] = round(
+                32767 * audio_mixer.gain_from_db(peak_dbfs)
+            )
         stream = io.BytesIO()
         with wave.open(stream, "wb") as output:
             output.setnchannels(1)
@@ -930,6 +934,100 @@ class BatchProducerTests(unittest.TestCase):
             self.store.history_ledger_path.read_bytes(),
             history_before,
         )
+
+    def test_installed_ambience_repair_scales_hot_speech_before_quantizing(self):
+        imported, _asset, production = self._install_ambience_repair_fixture(
+            peak_dbfs=-0.54,
+        )
+        preview = self.producer.preview_installed_ambience_repair(
+            imported["adventure_id"],
+            imported["revision"],
+            production,
+        )
+        repaired = self.producer.execute_installed_ambience_repair(
+            imported["adventure_id"],
+            imported["revision"],
+            production,
+            preview_hash=preview["preview_hash"],
+        )
+
+        self.assertEqual(repaired["status"], "completed")
+        revision_info = self.store._read_registry()["adventures"][
+            imported["adventure_id"]
+        ]["revisions"][str(imported["revision"])]
+        revision_root, _manifest, adventure = self.store._read_installed_adventure(
+            imported["adventure_id"],
+            imported["revision"],
+            revision_info,
+        )
+        event_path = revision_root.joinpath(
+            *prepared_adventures.PurePosixPath(
+                adventure["playback_events"]["opening"]["file"]
+            ).parts
+        )
+        quality = self.producer._inspect_final_telephone(event_path.read_bytes())
+        self.assertEqual(quality["clipped_fraction"], 0.0)
+        self.assertLess(quality["peak_dbfs"], -0.46)
+
+    def test_installed_ambience_repair_uses_telephone_derivative_of_high_rate_master(self):
+        imported, _asset, production = self._install_ambience_repair_fixture()
+        frames = 44100
+        samples = [
+            int(5000 * math.sin(2 * math.pi * 440 * index / 44100))
+            for index in range(frames)
+        ]
+        stream = io.BytesIO()
+        with wave.open(stream, "wb") as output:
+            output.setnchannels(1)
+            output.setsampwidth(2)
+            output.setframerate(44100)
+            output.writeframes(struct.pack(f"<{frames}h", *samples))
+        metadata = audio_library._offline_foley_metadata(
+            audio_library.OFFLINE_FOLEY_BY_ID[
+                "core_foley.sfx.rain_windowpane"
+            ]
+        )
+        metadata.update({
+            "category": "ambience",
+            "loop_suitable": True,
+            "speech_overlap_behavior": "duck_under_dialogue",
+        })
+        archive_asset = self.library.add_recording(
+            "custom.archive.high_rate_ambience",
+            stream.getvalue(),
+            "archive-rain.wav",
+            metadata,
+        )
+        production["sfx_cues"][0]["asset_id"] = archive_asset["id"]
+        master = self.library.read_audio(
+            archive_asset["id"],
+            kind="master",
+            revision=archive_asset["revision"],
+        )
+        telephone = self.library.read_audio(
+            archive_asset["id"],
+            kind="telephone",
+            revision=archive_asset["revision"],
+        )
+        with wave.open(io.BytesIO(master), "rb") as master_wav:
+            self.assertEqual(master_wav.getframerate(), 44100)
+        with wave.open(io.BytesIO(telephone), "rb") as telephone_wav:
+            self.assertEqual(telephone_wav.getframerate(), 8000)
+
+        preview = self.producer.preview_installed_ambience_repair(
+            imported["adventure_id"],
+            imported["revision"],
+            production,
+        )
+        repaired = self.producer.execute_installed_ambience_repair(
+            imported["adventure_id"],
+            imported["revision"],
+            production,
+            preview_hash=preview["preview_hash"],
+        )
+
+        self.assertEqual(preview["status"], "preview")
+        self.assertEqual(repaired["status"], "completed")
 
     def test_installed_ambience_repair_quality_failure_leaves_every_event_untouched(self):
         imported, _asset, production = self._install_ambience_repair_fixture()
@@ -3842,6 +3940,35 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(completed["status"], "completed")
         self.assertEqual(calls.count(repeated_text), 1)
         self.assertEqual(len(calls), plan["request_count"])
+
+    def test_identical_radio_stage_and_replay_turns_apply_effect_once(self):
+        repeated_text = "The lantern is still burning beside the old bridge."
+        turn = {
+            "speaker": "mara_vale",
+            "text": repeated_text,
+            "voice_effect": "radio",
+        }
+        production = {
+            "combine_two_speaker_scenes": False,
+            "audio_script": {
+                "schema_version": 1,
+                "events": {
+                    "stage:1": [turn],
+                    "replay:1": [turn],
+                },
+            },
+        }
+        plan = self.producer.create_plan(self.adventure, production)
+        queued = self.producer.start_job(plan["plan_hash"], mode="mock")
+        completed = self._wait(queued["job_id"])
+
+        self.assertEqual(completed["status"], "completed")
+        package = self.producer.get_package(queued["job_id"])
+        with zipfile.ZipFile(io.BytesIO(package)) as archive:
+            self.assertEqual(
+                archive.read("audio/stage-1.wav"),
+                archive.read("audio/replay-1.wav"),
+            )
 
     def test_two_speaker_batch_is_skipped_when_only_one_single_turn_is_uncached(self):
         turns = [

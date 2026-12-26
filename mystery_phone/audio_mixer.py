@@ -816,7 +816,7 @@ def mix_looping_cues_into_telephone_wav(telephone_wav, cues):
             or not -60 <= gain_db <= 24
         ):
             raise AudioMixError("An installed looping ambience cue is invalid.")
-        cue_samples = _read_master_wav(audio, sample_rate=SAMPLE_RATE)
+        cue_samples = _read_telephone_wav(audio)
         start = round(float(start_seconds) * SAMPLE_RATE)
         available_frames = max(0, len(samples) - start)
         count = (
@@ -839,6 +839,11 @@ def mix_looping_cues_into_telephone_wav(telephone_wav, cues):
         gain = gain_from_db(gain_db)
         for index, sample in enumerate(cue_samples):
             mixed[start + index] += sample * gain
+    max_abs = max((abs(sample) for sample in mixed), default=0.0)
+    peak_limit = 32767 * gain_from_db(-1.5)
+    if max_abs > peak_limit:
+        scale = peak_limit / max_abs
+        mixed = array("d", (sample * scale for sample in mixed))
     return _wav_bytes(array("h", (
         max(-32768, min(32767, round(sample)))
         for sample in mixed

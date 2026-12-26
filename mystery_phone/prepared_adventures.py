@@ -4162,6 +4162,22 @@ class PreparedAdventureStore:
         expected_manifest_sha256,
         event_updates,
     ):
+        with self._locked():
+            return self._update_installed_event_audio_under_lock(
+                adventure_id,
+                revision,
+                expected_manifest_sha256=expected_manifest_sha256,
+                event_updates=event_updates,
+            )
+
+    def _update_installed_event_audio_under_lock(
+        self,
+        adventure_id,
+        revision,
+        *,
+        expected_manifest_sha256,
+        event_updates,
+    ):
         """Replace repaired event WAVs and their installed integrity metadata."""
         if (
             not isinstance(adventure_id, str)
@@ -4185,7 +4201,7 @@ class PreparedAdventureStore:
         previous_registry = None
         previous_files = {}
         try:
-            with self._locked():
+            with self._thread_lock:
                 registry = self._read_registry()
                 record = registry["adventures"].get(adventure_id)
                 revision_info = (
@@ -4214,14 +4230,19 @@ class PreparedAdventureStore:
                 manifest_path = revision_root / "manifest.json"
                 manifest_bytes = manifest_path.read_bytes()
                 actual_manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+                pinned_manifest_sha256 = (
+                    revision_info.get("installed_manifest_sha256")
+                    or revision_info.get("file_hashes", {}).get("manifest.json")
+                )
                 if (
                     not hmac.compare_digest(
                         actual_manifest_sha256,
                         expected_manifest_sha256,
                     )
+                    or not isinstance(pinned_manifest_sha256, str)
+                    or not SHA256_PATTERN.fullmatch(pinned_manifest_sha256)
                     or not hmac.compare_digest(
-                        actual_manifest_sha256,
-                        revision_info.get("installed_manifest_sha256", ""),
+                        actual_manifest_sha256, pinned_manifest_sha256
                     )
                 ):
                     raise PreparedAdventureError(
@@ -4467,6 +4488,9 @@ class PreparedAdventureStore:
         finally:
             if staging_root is not None:
                 shutil.rmtree(staging_root, ignore_errors=True)
+            with self._catalog_cache_lock:
+                self._public_adventures_cache_signature = None
+                self._public_adventures_cache = None
 
     def select(
         self,
