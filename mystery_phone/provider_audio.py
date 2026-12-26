@@ -107,23 +107,30 @@ class _ProviderHTTPSConnection(http.client.HTTPSConnection):
         try:
             super().connect()
         except ssl.SSLError as error:
+            self.close()
             raise _ProviderTLSHandshakeError(
                 "TLS handshake failed before the request was sent."
             ) from error
         except TimeoutError as error:
+            self.close()
             raise _ProviderPreSendTimeout(
                 "The connection timed out before the request was sent."
             ) from error
 
+    def getresponse(self, *args, **kwargs):
+        try:
+            return super().getresponse(*args, **kwargs)
+        except http.client.HTTPException:
+            self.close()
+            raise
+
 
 class _ProviderHTTPSHandler(urllib.request.HTTPSHandler):
     def https_open(self, request):
-        return self.do_open(
-            _ProviderHTTPSConnection,
-            request,
-            context=self._context,
-            check_hostname=self._check_hostname,
-        )
+        kwargs = {"context": self._context}
+        if hasattr(self, "_check_hostname"):
+            kwargs["check_hostname"] = self._check_hostname
+        return self.do_open(_ProviderHTTPSConnection, request, **kwargs)
 
 
 def _definite_pre_send_failure(error):
@@ -144,6 +151,13 @@ def _network_failure(error, *, timeout_seconds):
         return ProviderAudioError(
             "provider_connection_failed",
             "The provider connection could not be established; no request was sent.",
+        )
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return BillingUncertainTimeoutError(
+            "The provider request timed out or its response was incomplete; do not retry.",
+            code="billing_uncertain_timeout",
+            timeout_seconds=timeout_seconds,
         )
     return BillingUncertainTimeoutError(
         "The provider connection ended before a complete response arrived; do not retry.",
@@ -461,7 +475,7 @@ class ElevenLabsSfxProvider:
                 "The ElevenLabs request timed out or its response was incomplete; do not retry.",
                 timeout_seconds=self.timeout_seconds,
             ) from None
-        except (OSError, urllib.error.URLError) as error:
+        except (http.client.HTTPException, OSError, urllib.error.URLError) as error:
             raise _network_failure(
                 error,
                 timeout_seconds=self.timeout_seconds,
@@ -861,7 +875,7 @@ class GeminiAudioProvider:
                 "The provider request timed out or its response was incomplete; do not retry.",
                 timeout_seconds=self.timeout_seconds,
             ) from None
-        except (OSError, urllib.error.URLError) as error:
+        except (http.client.HTTPException, OSError, urllib.error.URLError) as error:
             raise _network_failure(
                 error,
                 timeout_seconds=self.timeout_seconds,

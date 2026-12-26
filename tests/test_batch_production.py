@@ -49,12 +49,14 @@ from mystery_phone.prepared_fixture import build_fixture_package
 from mystery_phone.provider_audio import (
     AudioProviderClient,
     BillingUncertainTimeoutError,
+    ElevenLabsSfxProvider,
     GeminiAudioProvider,
     LYRIA_MODELS,
     MockAudioProvider,
     ProviderAudioError,
     TTS_MODELS,
     _ProviderHTTPSConnection,
+    _ProviderHTTPSHandler,
     _ProviderPreSendTimeout,
     _ProviderTLSHandshakeError,
     render_tts_prompt,
@@ -449,6 +451,28 @@ class BatchProducerTests(unittest.TestCase):
         import socket
         import ssl
 
+        handler = _ProviderHTTPSHandler()
+        if hasattr(handler, "_check_hostname"):
+            del handler._check_hostname
+        opened = {}
+
+        def capture_open(connection_class, request, **kwargs):
+            opened.update({
+                "connection_class": connection_class,
+                "request": request,
+                "kwargs": kwargs,
+            })
+            return "opened"
+
+        handler.do_open = capture_open
+        request = urllib.request.Request(
+            "https://generativelanguage.googleapis.com/v1beta/test",
+        )
+        self.assertEqual(handler.https_open(request), "opened")
+        self.assertIs(opened["connection_class"], _ProviderHTTPSConnection)
+        self.assertIs(opened["request"], request)
+        self.assertEqual(opened["kwargs"], {"context": handler._context})
+
         for failure in (
             socket.gaierror("private DNS failure"),
             ConnectionRefusedError("private connection refusal"),
@@ -478,28 +502,49 @@ class BatchProducerTests(unittest.TestCase):
                 )
                 self.assertFalse(raised.exception.billing_uncertain)
 
-        with patch.object(
-            http.client.HTTPSConnection,
-            "connect",
-            side_effect=ssl.SSLError("private TLS handshake failure"),
+        for failure, expected_error in (
+            (
+                ssl.SSLError("private TLS handshake failure"),
+                _ProviderTLSHandshakeError,
+            ),
+            (
+                TimeoutError("private connect timeout"),
+                _ProviderPreSendTimeout,
+            ),
         ):
             connection = _ProviderHTTPSConnection(
                 "generativelanguage.googleapis.com"
             )
-            with self.assertRaises(_ProviderTLSHandshakeError):
+            with (
+                patch.object(
+                    http.client.HTTPSConnection,
+                    "connect",
+                    side_effect=failure,
+                ),
+                patch.object(
+                    connection,
+                    "close",
+                    wraps=connection.close,
+                ) as close,
+                self.assertRaises(expected_error),
+            ):
                 connection.connect()
-            connection.close()
-        with patch.object(
-            http.client.HTTPSConnection,
-            "connect",
-            side_effect=TimeoutError("private connect timeout"),
+            close.assert_called_once()
+
+        connection = _ProviderHTTPSConnection(
+            "generativelanguage.googleapis.com"
+        )
+        with (
+            patch.object(
+                http.client.HTTPSConnection,
+                "getresponse",
+                side_effect=http.client.BadStatusLine("private bad status"),
+            ),
+            patch.object(connection, "close") as close,
+            self.assertRaises(http.client.BadStatusLine),
         ):
-            connection = _ProviderHTTPSConnection(
-                "generativelanguage.googleapis.com"
-            )
-            with self.assertRaises(_ProviderPreSendTimeout):
-                connection.connect()
-            connection.close()
+            connection.getresponse()
+        close.assert_called_once()
 
         class UnclassifiedTLSErrorOpener:
             def open(self, *_args, **_kwargs):
@@ -519,6 +564,62 @@ class BatchProducerTests(unittest.TestCase):
             )
         self.assertTrue(raised.exception.billing_uncertain)
         self.assertEqual(raised.exception.code, "connection_lost")
+
+        for failure, expected_code in (
+            (
+                http.client.BadStatusLine("private bad status"),
+                "connection_lost",
+            ),
+            (
+                urllib.error.URLError(TimeoutError("private response timeout")),
+                "billing_uncertain_timeout",
+            ),
+        ):
+            class BrokenResponseOpener:
+                def open(self, *_args, **_kwargs):
+                    raise failure
+
+            provider = GeminiAudioProvider(
+                provider_engine=object(),
+                opener=BrokenResponseOpener(),
+            )
+            with self.subTest(error=type(failure).__name__):
+                with self.assertRaises(ProviderAudioError) as raised:
+                    provider._open(
+                        urllib.request.Request(
+                            "https://generativelanguage.googleapis.com/v1beta/test",
+                            data=b"{}",
+                            method="POST",
+                        )
+                    )
+                self.assertEqual(raised.exception.code, expected_code)
+                self.assertTrue(raised.exception.billing_uncertain)
+
+        for provider_class in (GeminiAudioProvider, ElevenLabsSfxProvider):
+            class BrokenResponseOpener:
+                def open(self, *_args, **_kwargs):
+                    raise http.client.BadStatusLine("private bad status")
+
+            provider = provider_class(
+                opener=BrokenResponseOpener(),
+                api_key_provider=lambda: "test-only-key",
+                **(
+                    {"provider_engine": object()}
+                    if provider_class is GeminiAudioProvider
+                    else {}
+                ),
+            )
+            with self.subTest(provider=provider_class.__name__):
+                with self.assertRaises(ProviderAudioError) as raised:
+                    provider._open(
+                        urllib.request.Request(
+                            "https://generativelanguage.googleapis.com/v1beta/test",
+                            data=b"{}",
+                            method="POST",
+                        )
+                    )
+                self.assertEqual(raised.exception.code, "connection_lost")
+                self.assertTrue(raised.exception.billing_uncertain)
 
         for status_code in (400, 401, 403, 404):
             body = io.BytesIO(b"rejected")
