@@ -343,6 +343,28 @@ class SoundArchiveIngressTests(unittest.TestCase):
 
 
 
+    def test_ambience_repair_report_endpoint_is_basename_only_and_read_only(self):
+        filename = "a" * 32 + ".txt"
+        report_path = self.producer.ambience_repair_reports_root / filename
+        report_path.write_text("Outcome: SUCCESS\n", encoding="utf-8")
+
+        status, body, headers = self._get(
+            f"/api/prepared-adventures/ambience-repair/reports/{filename}"
+        )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"Outcome: SUCCESS\n")
+        self.assertIn("text/plain", headers.get("Content-Type", ""))
+        self.assertTrue(report_path.is_file())
+
+        invalid_path = (
+            "/api/prepared-adventures/ambience-repair/reports/"
+            f"%2e%2e%2f{filename}"
+        )
+        with self.assertRaises(HTTPError) as rejected:
+            self._get(invalid_path)
+        self.assertEqual(rejected.exception.code, 404)
+
     def test_seeded_ringtone_is_not_implicitly_selected_for_adventures(self):
         theme_id = next(iter(creative_resources.THEME_PROFILES))
         self.assertEqual(
@@ -772,6 +794,21 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         disabled = self.application.state()["production_office"]
         self.assertTrue(disabled["elevenlabs_api_key_configured"])
         self.assertFalse(disabled["sfx_provider_execution_enabled"])
+
+    def test_production_office_lists_spoiler_free_installed_repair_choices(self):
+        choices = self.application.state()["production_office"][
+            "ambience_repair_adventures"
+        ]
+
+        self.assertEqual(
+            choices,
+            [{
+                "adventure_id": FIXTURE_ID,
+                "revision": self.revision,
+                "title": "The Lantern Keeper's Note",
+            }],
+        )
+        self.assertNotIn("case", json.dumps(choices).lower())
 
 
 
@@ -1961,7 +1998,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
 
         self.assertEqual(status, 200)
         self.assertEqual(pack["schema_version"], 1)
-        self.assertEqual(pack["application_version"], "0.1.60")
+        self.assertEqual(pack["application_version"], "0.1.61")
         self.assertIsInstance(pack["generated_at"], str)
         self.assertIsInstance(pack["showrunner_brief"], str)
         self.assertIsInstance(pack["history_summary"], dict)

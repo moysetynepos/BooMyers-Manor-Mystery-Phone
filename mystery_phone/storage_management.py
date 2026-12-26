@@ -536,15 +536,29 @@ class StorageManager:
 
         speech_keys = set()
         for turn_key, reference in speech_cache.items():
+            cache_hashes_valid = all(
+                isinstance(reference.get(field), str)
+                and SHA256_PATTERN.fullmatch(reference[field])
+                for field in ("master_sha256", "telephone_sha256")
+            ) if isinstance(reference, dict) else False
+            in_plan_cache_hit = (
+                isinstance(reference, dict)
+                and reference.get("in_plan_cache_hit") is True
+            )
             if (
                 not isinstance(turn_key, str)
                 or not isinstance(reference, dict)
                 or not isinstance(reference.get("key_sha256"), str)
                 or not SHA256_PATTERN.fullmatch(reference["key_sha256"])
-                or not all(
-                    isinstance(reference.get(field), str)
-                    and SHA256_PATTERN.fullmatch(reference[field])
-                    for field in ("master_sha256", "telephone_sha256")
+                or not (
+                    cache_hashes_valid
+                    or (
+                        in_plan_cache_hit
+                        and not {
+                            "master_sha256",
+                            "telephone_sha256",
+                        }.intersection(reference)
+                    )
                 )
             ):
                 raise ValueError("story speech cache reference is invalid")

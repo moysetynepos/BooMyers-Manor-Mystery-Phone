@@ -1,5 +1,10 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.61
+
+- Repair skipped looping ambience on installed stories without provider calls,
+  prevent repeated speech synthesis, and correct production preflight warnings.
+
 ## 0.1.60
 
 - Make The Telephone a direct Home Assistant player, add permanent spoiler-safe

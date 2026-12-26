@@ -643,6 +643,31 @@ class AuthoredScriptMixerTests(unittest.TestCase):
         self.assertTrue(duration_cue["looped"])
         self.assertAlmostEqual(duration_cue["duration_seconds"], 0.35, places=2)
 
+    def test_looped_sound_effect_overlaps_speech_without_lowering_its_level(self):
+        speech = _wav(1.0, frequency=440, amplitude=12000)
+        cue_audio = _wav(0.2, frequency=220, amplitude=9000)
+        speech_only = _read_samples(mix_authored_script([{"audio": speech}]))
+        diagnostics = {}
+        mixed = _read_samples(mix_authored_script(
+            [{"audio": speech}],
+            sound_effects=[{
+                "audio": cue_audio,
+                "anchor_id": "between_segments",
+                "loop": True,
+                "gain_db": -60,
+            }],
+            diagnostics=diagnostics,
+        ))
+
+        cue = diagnostics["cues"][0]
+        self.assertEqual(cue["status"], "mixed")
+        self.assertTrue(cue["looped"])
+        self.assertEqual(cue["crossfade_ms"], 150)
+        self.assertEqual(cue["gain_db"], -60)
+        self.assertAlmostEqual(cue["duration_seconds"], 1.0, places=2)
+        self.assertGreater(abs(speech_only[14]), 11000)
+        self.assertLess(abs(mixed[14] - speech_only[14]), 15)
+
     def test_underscore_music_fades_only_during_trailing_music_tail(self):
         speech = _wav(0.4, amplitude=6000)
         cue = {

@@ -70,7 +70,7 @@ def _write_report(path, outcome, checks, detail, ffmpeg_mode):
     lines = [
         f"Outcome: {outcome}",
         "Assignment: 26 authored-script audio production",
-        "Coverage: deterministic local plan, mock audio production, package v1 validation/import, and spoiler-free report.",
+        "Coverage: deterministic local plan, mock audio production, package v1 validation/import, offline in-place ambience repair, and spoiler-free report.",
         "External HTTP calls: blocked and observed 0.",
         "Paid provider requests: 0.",
         f"FFmpeg conversion: {ffmpeg_mode}.",
@@ -124,6 +124,7 @@ def run_acceptance():
     checks = []
     provider = _CountingMockProvider()
     producer = None
+    outcome = "failed"
     ffmpeg_binary = shutil.which("ffmpeg")
     ffmpeg_mode = (
         "system FFmpeg executable"
@@ -255,6 +256,118 @@ def run_acceptance():
                     .get("validation_status") == "ready"
                 ),
             ))
+            provider_calls_before_repair = provider.calls
+            ambience_asset_id = "core_foley.sfx.rain_windowpane"
+            ambience_variant = audio_library.OFFLINE_FOLEY_BY_ID[
+                ambience_asset_id
+            ]
+            ambience_metadata = audio_library._offline_foley_metadata(
+                ambience_variant
+            )
+            ambience_metadata["loop_suitable"] = True
+            ambience_asset = library.add_recording(
+                ambience_asset_id,
+                audio_library.generate_offline_foley_wav(ambience_asset_id),
+                f"{ambience_asset_id}.wav",
+                ambience_metadata,
+            )
+            repair_production = {
+                "sfx_cues": [{
+                    "event_id": "opening",
+                    "asset_id": ambience_asset["id"],
+                    "revision": ambience_asset["revision"],
+                    "start_seconds": 0,
+                    "loop": True,
+                    "gain_db": -20,
+                }],
+            }
+            producer.options["batch_audio_execution_enabled"] = False
+            history_before_repair = store.history_ledger_path.read_bytes()
+            catalog_before_repair = library.catalog_path.read_bytes()
+            registry_before_repair = store._read_registry()
+            installed_revision = (
+                registry_before_repair["adventures"][adventure_id]
+                ["revisions"]["1"]
+            )
+            revision_root = store._revision_directory(adventure_id, 1)
+            installed_adventure = store._read_installed_adventure(
+                adventure_id,
+                1,
+                installed_revision,
+            )[2]
+            opening_file = installed_adventure["playback_events"]["opening"][
+                "file"
+            ]
+            opening_path = revision_root.joinpath(*Path(opening_file).parts)
+            opening_before = opening_path.read_bytes()
+            with (
+                patch.object(
+                    provider,
+                    "synthesize_speech",
+                    side_effect=AssertionError(
+                        "Offline ambience repair attempted speech generation."
+                    ),
+                ),
+                patch.object(
+                    provider,
+                    "generate_music",
+                    side_effect=AssertionError(
+                        "Offline ambience repair attempted music generation."
+                    ),
+                ),
+            ):
+                repair_preview = producer.preview_installed_ambience_repair(
+                    adventure_id,
+                    1,
+                    repair_production,
+                )
+                repair_result = producer.execute_installed_ambience_repair(
+                    adventure_id,
+                    1,
+                    repair_production,
+                    preview_hash=repair_preview["preview_hash"],
+                )
+            repaired_registry = store._read_registry()
+            repaired_revision = repaired_registry["adventures"][adventure_id][
+                "revisions"
+            ]["1"]
+            repaired_manifest_path = revision_root / "manifest.json"
+            repaired_manifest = json.loads(repaired_manifest_path.read_bytes())
+            checks.append((
+                "offline installed ambience preview and in-place repair",
+                bool(
+                    repair_preview["dry_run"]
+                    and repair_preview["provider_calls"] == 0
+                    and repair_preview["estimated_cost_gbp"] == 0.0
+                    and repair_preview["master_files_required"] == 0
+                    and repair_result["status"] == "completed"
+                    and repair_result["updated_events"] == ["opening"]
+                    and repair_result["provider_calls"] == 0
+                    and repair_result["estimated_cost_gbp"] == 0.0
+                    and "Outcome: SUCCESS" in (
+                        producer.ambience_repair_reports_root
+                        / repair_result["report"]
+                    ).read_text(encoding="utf-8")
+                    and opening_path.read_bytes() != opening_before
+                    and repaired_manifest["ambience_repairs"]["opening"][
+                        "status"
+                    ] == "repaired"
+                    and provider.calls == provider_calls_before_repair
+                    and library.catalog_path.read_bytes()
+                    == catalog_before_repair
+                    and store.history_ledger_path.read_bytes()
+                    == history_before_repair
+                    and {
+                        name
+                        for name, digest in installed_revision[
+                            "file_hashes"
+                        ].items()
+                        if repaired_revision["file_hashes"].get(name)
+                        != digest
+                    } == {opening_file, "manifest.json"}
+                    and not list(revision_root.rglob("*.master.wav"))
+                ),
+            ))
             checks.append(("mock provider only", provider.calls > 0))
         checks.append(("zero outbound HTTP", True))
         checks.append((
@@ -349,8 +462,24 @@ def run_acceptance():
         return 0 if passed else 1
     except Exception as error:
         checks.append(("acceptance execution", False))
+        failure_code = getattr(error, "code", None)
+        failure_stage = getattr(error, "stage", None)
+        failure_label = " ".join(
+            value
+            for value in (failure_stage, failure_code)
+            if isinstance(value, str) and value
+        )
+        failure_details = str(error).replace("\n", " ")[:300]
+        cause = error.__cause__
+        if cause is not None:
+            failure_details += (
+                f"; caused by {type(cause).__name__}: "
+                f"{str(cause).replace(chr(10), ' ')[:300]}"
+            )
         detail = (
-            f"Failure stage: local acceptance; error type: {type(error).__name__}. "
+            f"Failure stage: {failure_label or 'local acceptance'}; "
+            f"error type: {type(error).__name__}; "
+            f"details: {failure_details}. "
             "Next action: run the targeted batch-production tests and inspect local storage/FFmpeg readiness."
         )
         for name, passed in checks:
@@ -361,8 +490,8 @@ def run_acceptance():
         worker = producer._worker if producer is not None else None
         if worker is not None and worker.is_alive():
             worker.join(timeout=5)
-        if worker is not None and worker.is_alive():
-            print(f"Preserved active acceptance work directory: {work}")
+        if (worker is not None and worker.is_alive()) or outcome != "PASS":
+            print(f"Preserved acceptance diagnostics: {work}")
         else:
             shutil.rmtree(work, ignore_errors=True)
         print(f"Assignment 26 spoiler-free report: {report_path}")

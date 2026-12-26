@@ -735,11 +735,17 @@ def _equal_power_loop(samples, target_frames, crossfade_frames):
     ))
 
 
-def _fade_music(samples, fade_in_seconds, fade_out_seconds):
+def _fade_music(
+    samples,
+    fade_in_seconds,
+    fade_out_seconds,
+    *,
+    sample_rate=MASTER_SAMPLE_RATE,
+):
     faded = array("h", samples)
     total = len(faded)
-    fade_in = min(total, max(0, round(fade_in_seconds * MASTER_SAMPLE_RATE)))
-    fade_out = min(total, max(0, round(fade_out_seconds * MASTER_SAMPLE_RATE)))
+    fade_in = min(total, max(0, round(fade_in_seconds * sample_rate)))
+    fade_out = min(total, max(0, round(fade_out_seconds * sample_rate)))
     for index in range(fade_in):
         envelope = math.sin((index + 1) / max(1, fade_in) * math.pi / 2)
         faded[index] = round(faded[index] * envelope)
@@ -748,6 +754,100 @@ def _fade_music(samples, fade_in_seconds, fade_out_seconds):
         sample_index = total - fade_out + index
         faded[sample_index] = round(faded[sample_index] * envelope)
     return faded
+
+
+def _faded_loop_samples(
+    samples,
+    target_frames,
+    *,
+    sample_rate,
+    fade_in_seconds=0.15,
+    fade_out_seconds=0.65,
+):
+    loop = _equal_power_loop(
+        samples,
+        target_frames,
+        round(0.150 * sample_rate),
+    )
+    return _fade_music(
+        loop,
+        fade_in_seconds,
+        fade_out_seconds,
+        sample_rate=sample_rate,
+    )
+
+
+def mix_looping_cues_into_telephone_wav(telephone_wav, cues):
+    """Layer validated looping beds onto an installed 8 kHz event in memory."""
+    samples = _read_telephone_wav(telephone_wav)
+    cues = list(cues or ())
+    if not cues or len(cues) > MAX_AUTHORED_CUES:
+        raise AudioMixError("An installed repair requires 1 to 32 looping cues.")
+    mixed = array("d", (float(sample) for sample in samples))
+    for cue in cues:
+        if not isinstance(cue, dict) or cue.get("loop") is not True:
+            raise AudioMixError("An installed ambience repair accepts looping cues only.")
+        if cue.get("speech_overlap_behavior") == "avoid_speech":
+            raise AudioMixError(
+                "Speech-avoiding ambience cannot be repaired without authored dialogue boundaries."
+            )
+        audio = cue.get("audio")
+        start_seconds = cue.get("start_seconds", 0.0)
+        duration_seconds = cue.get("duration_seconds")
+        gain_db = cue.get("gain_db", -10.0)
+        if (
+            not isinstance(audio, bytes)
+            or isinstance(start_seconds, bool)
+            or not isinstance(start_seconds, (int, float))
+            or not math.isfinite(start_seconds)
+            or start_seconds < 0
+            or isinstance(duration_seconds, bool)
+            or (
+                duration_seconds is not None
+                and (
+                    not isinstance(duration_seconds, (int, float))
+                    or not math.isfinite(duration_seconds)
+                    or duration_seconds <= 0
+                )
+            )
+            or isinstance(gain_db, bool)
+            or not isinstance(gain_db, (int, float))
+            or not math.isfinite(gain_db)
+            or not -60 <= gain_db <= 24
+        ):
+            raise AudioMixError("An installed looping ambience cue is invalid.")
+        cue_samples = _read_telephone_wav(audio)
+        start = round(float(start_seconds) * SAMPLE_RATE)
+        available_frames = max(0, len(samples) - start)
+        count = (
+            min(
+                available_frames,
+                round(float(duration_seconds) * SAMPLE_RATE),
+            )
+            if duration_seconds is not None
+            else available_frames
+        )
+        if count <= 0:
+            raise AudioMixError(
+                "An installed looping ambience cue starts outside its event."
+            )
+        cue_samples = _faded_loop_samples(
+            cue_samples,
+            count,
+            sample_rate=SAMPLE_RATE,
+        )
+        gain = gain_from_db(gain_db)
+        for index, sample in enumerate(cue_samples):
+            mixed[start + index] += sample * gain
+    max_abs = max((abs(sample) for sample in mixed), default=0.0)
+    peak_limit = 32767 * gain_from_db(-1.5)
+    if max_abs > peak_limit:
+        scale = peak_limit / max_abs
+        mixed = array("d", (sample * scale for sample in mixed))
+    return _wav_bytes(array("h", (
+        max(-32768, min(32767, round(sample)))
+        for sample in mixed
+    )))
 
 
 def _one_pole(samples, cutoff_hz, *, highpass):
@@ -1650,15 +1750,15 @@ def mix_authored_script(
                 else available_frames
             )
             count = min(loop_target, available_frames)
-            if count > raw_cue_frames:
-                cue_samples = _equal_power_loop(
-                    cue_samples,
-                    count,
-                    round(0.150 * MASTER_SAMPLE_RATE),
-                )
-                looped = True
-            else:
-                cue_samples = cue_samples[:count]
+            crossfade_ms = 150
+            looped = True
+            cue_samples = _faded_loop_samples(
+                cue_samples,
+                count,
+                sample_rate=MASTER_SAMPLE_RATE,
+                fade_in_seconds=fade_in_seconds,
+                fade_out_seconds=fade_out_seconds,
+            )
         else:
             count = min(len(cue_samples), requested_frames)
             cue_samples = cue_samples[:count]
@@ -1674,11 +1774,27 @@ def mix_authored_script(
             })
             return
         end = start + count
-        overlap_behavior = cue.get("speech_overlap_behavior", "between_dialogue_only")
+        overlap_behavior = cue.get("speech_overlap_behavior")
+        if kind == "sound_effect" and cue.get("loop") is True:
+            overlap_behavior = (
+                "avoid_speech" if overlap_behavior == "avoid_speech"
+                else "allow_overlap"
+            )
+        elif overlap_behavior is None:
+            overlap_behavior = "between_dialogue_only"
         requested_start = start
         safe_gap_required = (
             kind == "sound_effect"
-            and overlap_behavior in {"between_dialogue_only", "never_overlap_dialogue"}
+            and (
+                overlap_behavior in {
+                    "between_dialogue_only",
+                    "never_overlap_dialogue",
+                }
+                or (
+                    cue.get("loop") is True
+                    and overlap_behavior == "avoid_speech"
+                )
+            )
             and anchor not in pre_dialogue_anchors | post_dialogue_anchors
         )
         if safe_gap_required:
@@ -1844,10 +1960,14 @@ def mix_authored_script(
             "start_seconds": round(start / MASTER_SAMPLE_RATE, 3),
             "duration_seconds": round(count / MASTER_SAMPLE_RATE, 3),
             "fade_in_seconds": (
-                round(float(fade_in_seconds), 3) if kind == "music" else None
+                round(float(fade_in_seconds), 3)
+                if kind == "music" or looped
+                else None
             ),
             "fade_out_seconds": (
-                round(float(fade_out_seconds), 3) if kind == "music" else None
+                round(float(fade_out_seconds), 3)
+                if kind == "music" or looped
+                else None
             ),
             "looped": looped,
             "crossfade_ms": crossfade_ms if looped else None,

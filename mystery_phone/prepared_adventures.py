@@ -4005,9 +4005,18 @@ class PreparedAdventureStore:
             )
             if (
                 not isinstance(manifest, dict)
-                or set(manifest) != {"package_schema_version", "files"}
+                or set(manifest) - {
+                    "package_schema_version",
+                    "files",
+                    "ambience_repairs",
+                }
+                or not {"package_schema_version", "files"}.issubset(manifest)
                 or manifest.get("package_schema_version") != PACKAGE_SCHEMA_VERSION
                 or not isinstance(manifest.get("files"), dict)
+                or (
+                    "ambience_repairs" in manifest
+                    and not isinstance(manifest.get("ambience_repairs"), dict)
+                )
                 or set(manifest["files"]) != set(file_hashes) - {"manifest.json"}
                 or any(
                     manifest["files"].get(name) != digest
@@ -4144,6 +4153,344 @@ class PreparedAdventureStore:
                 next_action="Restore the exact published recording from backup; the pending game transition is preserved.",
             )
         return resolved
+
+    def update_installed_event_audio(
+        self,
+        adventure_id,
+        revision,
+        *,
+        expected_manifest_sha256,
+        event_updates,
+    ):
+        with self._locked():
+            return self._update_installed_event_audio_under_lock(
+                adventure_id,
+                revision,
+                expected_manifest_sha256=expected_manifest_sha256,
+                event_updates=event_updates,
+            )
+
+    def _update_installed_event_audio_under_lock(
+        self,
+        adventure_id,
+        revision,
+        *,
+        expected_manifest_sha256,
+        event_updates,
+    ):
+        """Replace repaired event WAVs and their installed integrity metadata."""
+        if (
+            not isinstance(adventure_id, str)
+            or not ID_PATTERN.fullmatch(adventure_id)
+            or type(revision) is not int
+            or revision < 1
+            or not isinstance(expected_manifest_sha256, str)
+            or not SHA256_PATTERN.fullmatch(expected_manifest_sha256)
+            or not isinstance(event_updates, dict)
+            or not event_updates
+        ):
+            raise PreparedAdventureError(
+                "ambience_repair_request_invalid",
+                "The installed ambience repair request is incomplete.",
+                stage="ambience_repair",
+                next_action="Run a new dry-run preview for the selected installed adventure.",
+            )
+        staging_root = None
+        committed = []
+        registry_write_started = False
+        previous_registry = None
+        previous_files = {}
+        try:
+            with self._thread_lock:
+                registry = self._read_registry()
+                record = registry["adventures"].get(adventure_id)
+                revision_info = (
+                    record.get("revisions", {}).get(str(revision))
+                    if isinstance(record, dict)
+                    else None
+                )
+                if (
+                    not isinstance(revision_info, dict)
+                    or revision_info.get("validation_status") != "ready"
+                    or revision_info.get("publication_status") != "published"
+                ):
+                    raise PreparedAdventureError(
+                        "ambience_repair_adventure_unavailable",
+                        "The selected installed adventure revision is not published and ready.",
+                        adventure_id=adventure_id,
+                        revision=revision,
+                        stage="ambience_repair",
+                        next_action="Select an enabled, validated installed revision and preview again.",
+                    )
+                revision_root, manifest, adventure = self._read_installed_adventure(
+                    adventure_id,
+                    revision,
+                    revision_info,
+                )
+                manifest_path = revision_root / "manifest.json"
+                manifest_bytes = manifest_path.read_bytes()
+                actual_manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+                pinned_manifest_sha256 = (
+                    revision_info.get("installed_manifest_sha256")
+                    or revision_info.get("file_hashes", {}).get("manifest.json")
+                )
+                if (
+                    not hmac.compare_digest(
+                        actual_manifest_sha256,
+                        expected_manifest_sha256,
+                    )
+                    or not isinstance(pinned_manifest_sha256, str)
+                    or not SHA256_PATTERN.fullmatch(pinned_manifest_sha256)
+                    or not hmac.compare_digest(
+                        actual_manifest_sha256, pinned_manifest_sha256
+                    )
+                ):
+                    raise PreparedAdventureError(
+                        "ambience_repair_preview_stale",
+                        "The installed adventure changed after its dry-run preview.",
+                        adventure_id=adventure_id,
+                        revision=revision,
+                        expected=expected_manifest_sha256,
+                        actual=actual_manifest_sha256,
+                        stage="ambience_repair",
+                        next_action="Run a fresh dry-run preview before repairing this revision.",
+                    )
+                self._verify_installed_files(
+                    revision_root,
+                    revision_info["file_hashes"],
+                    adventure_id,
+                    revision,
+                )
+                playback_events = adventure.get("playback_events", {})
+                replacement_paths = {}
+                for event_id, update in event_updates.items():
+                    event = (
+                        playback_events.get(event_id)
+                        if isinstance(playback_events, dict)
+                        else None
+                    )
+                    if (
+                        not isinstance(event_id, str)
+                        or not isinstance(event, dict)
+                        or not isinstance(update, dict)
+                        or not isinstance(update.get("audio"), bytes)
+                        or not isinstance(update.get("expected_sha256"), str)
+                        or not SHA256_PATTERN.fullmatch(
+                            update["expected_sha256"]
+                        )
+                    ):
+                        raise PreparedAdventureError(
+                            "ambience_repair_event_invalid",
+                            "A selected installed playback event could not be safely updated.",
+                            adventure_id=adventure_id,
+                            revision=revision,
+                            stage="ambience_repair",
+                            next_action="Keep the installed revision unchanged and run a fresh preview.",
+                        )
+                    name = _safe_package_path(event.get("file"))
+                    if (
+                        not name
+                        or name not in revision_info["file_hashes"]
+                        or name in {"manifest.json", "adventure.json"}
+                        or not name.casefold().endswith(".wav")
+                    ):
+                        raise PreparedAdventureError(
+                            "ambience_repair_event_invalid",
+                            "A selected event does not reference a safe installed WAV file.",
+                            field=f"playback_events.{event_id}.file",
+                            adventure_id=adventure_id,
+                            revision=revision,
+                            stage="ambience_repair",
+                            next_action="Keep the installed revision unchanged and check its playback-event mapping.",
+                        )
+                    path = revision_root.joinpath(*PurePosixPath(name).parts)
+                    try:
+                        resolved = path.resolve(strict=True)
+                        resolved.relative_to(revision_root.resolve(strict=True))
+                    except (OSError, ValueError) as error:
+                        raise PreparedAdventureError(
+                            "ambience_repair_event_invalid",
+                            "A selected event WAV is missing or escaped its installed revision.",
+                            field=f"playback_events.{event_id}.file",
+                            adventure_id=adventure_id,
+                            revision=revision,
+                            affected_file=name,
+                            stage="ambience_repair",
+                            next_action="Restore the exact installed revision before retrying.",
+                        ) from error
+                    existing_bytes = resolved.read_bytes()
+                    existing_sha256 = hashlib.sha256(existing_bytes).hexdigest()
+                    if (
+                        not hmac.compare_digest(
+                            existing_sha256,
+                            update["expected_sha256"],
+                        )
+                        or name in replacement_paths.values()
+                    ):
+                        raise PreparedAdventureError(
+                            "ambience_repair_preview_stale",
+                            "An installed event WAV changed or is shared by multiple playback events.",
+                            adventure_id=adventure_id,
+                            revision=revision,
+                            affected_file=name,
+                            expected=update["expected_sha256"],
+                            actual=existing_sha256,
+                            stage="ambience_repair",
+                            next_action="Run a fresh preview; do not repair a changed or shared event file.",
+                        )
+                    replacement_paths[event_id] = name
+                    previous_files[name] = existing_bytes
+                new_file_hashes = dict(revision_info["file_hashes"])
+                for event_id, name in replacement_paths.items():
+                    new_file_hashes[name] = hashlib.sha256(
+                        event_updates[event_id]["audio"]
+                    ).hexdigest()
+                manifest["files"] = {
+                    name: digest
+                    for name, digest in sorted(new_file_hashes.items())
+                    if name != "manifest.json"
+                }
+                repairs = manifest.setdefault("ambience_repairs", {})
+                for event_id, update in event_updates.items():
+                    prior = repairs.get(event_id)
+                    history = (
+                        prior.get("history", [])
+                        if isinstance(prior, dict)
+                        and isinstance(prior.get("history"), list)
+                        else []
+                    )
+                    history = [
+                        *history,
+                        {
+                            "input_sha256": update["expected_sha256"],
+                            "output_sha256": new_file_hashes[
+                                replacement_paths[event_id]
+                            ],
+                            "cues": update.get("cues", []),
+                        },
+                    ][-8:]
+                    repairs[event_id] = {
+                        "status": "repaired",
+                        "output_sha256": new_file_hashes[
+                            replacement_paths[event_id]
+                        ],
+                        "cues": update.get("cues", []),
+                        "history": history,
+                    }
+                new_manifest_bytes = json.dumps(
+                    manifest,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                new_manifest_sha256 = hashlib.sha256(
+                    new_manifest_bytes
+                ).hexdigest()
+                new_file_hashes["manifest.json"] = new_manifest_sha256
+                previous_files["manifest.json"] = manifest_bytes
+                staging_root = Path(tempfile.mkdtemp(
+                    prefix=f"ambience-repair-{adventure_id}-{revision}-",
+                    dir=self.root,
+                ))
+                backup_root = staging_root / "backup"
+                backup_root.mkdir()
+                for name, content in previous_files.items():
+                    backup = backup_root / (
+                        hashlib.sha256(name.encode("utf-8")).hexdigest()
+                        + ".bak"
+                    )
+                    with backup.open("xb") as backup_file:
+                        backup_file.write(content)
+                        backup_file.flush()
+                        os.fsync(backup_file.fileno())
+                staged_paths = {}
+                for event_id, name in replacement_paths.items():
+                    staged = staging_root / (
+                        hashlib.sha256(event_id.encode("utf-8")).hexdigest()
+                        + ".wav"
+                    )
+                    with staged.open("xb") as staged_file:
+                        staged_file.write(event_updates[event_id]["audio"])
+                        staged_file.flush()
+                        os.fsync(staged_file.fileno())
+                    staged_paths[name] = staged
+                staged_manifest = staging_root / "manifest.json"
+                with staged_manifest.open("xb") as staged_file:
+                    staged_file.write(new_manifest_bytes)
+                    staged_file.flush()
+                    os.fsync(staged_file.fileno())
+                staged_paths["manifest.json"] = staged_manifest
+                previous_registry = self.registry_path.read_bytes()
+                for name, staged in staged_paths.items():
+                    target = revision_root.joinpath(
+                        *PurePosixPath(name).parts
+                    )
+                    os.replace(staged, target)
+                    committed.append(target)
+                revision_info["file_hashes"] = new_file_hashes
+                revision_info["installed_manifest_sha256"] = (
+                    new_manifest_sha256
+                )
+                registry_write_started = True
+                self._write_registry(registry)
+                return {
+                    "adventure_id": adventure_id,
+                    "revision": revision,
+                    "updated_events": sorted(event_updates),
+                    "installed_manifest_sha256": new_manifest_sha256,
+                }
+        except Exception as error:
+            rollback_errors = []
+            for target in reversed(committed):
+                name = target.relative_to(
+                    self._revision_directory(adventure_id, revision)
+                ).as_posix()
+                content = (
+                    previous_registry
+                    if name == "registry.json"
+                    else previous_files.get(name)
+                )
+                if content is None:
+                    continue
+                try:
+                    if name == "registry.json":
+                        _write_atomic(self.registry_path, content)
+                    else:
+                        _write_atomic(target, content)
+                except OSError as rollback_error:
+                    rollback_errors.append(type(rollback_error).__name__)
+            if registry_write_started and previous_registry is not None:
+                try:
+                    _write_atomic(self.registry_path, previous_registry)
+                except OSError as rollback_error:
+                    rollback_errors.append(type(rollback_error).__name__)
+            if isinstance(error, PreparedAdventureError) and not rollback_errors:
+                raise
+            raise PreparedAdventureError(
+                "ambience_repair_commit_failed",
+                "The installed ambience repair did not complete; rollback was attempted.",
+                adventure_id=adventure_id,
+                revision=revision,
+                expected="all selected event WAVs, manifest, and registry updated",
+                actual=(
+                    f"{type(error).__name__}; rollback errors: "
+                    + (", ".join(rollback_errors) if rollback_errors else "none")
+                ),
+                stage="ambience_repair_commit",
+                retry_possible=not rollback_errors,
+                next_action=(
+                    "Download the repair report. If rollback errors are listed, "
+                    "preserve the adventure directory and restore it from a verified backup."
+                    if rollback_errors
+                    else "Run a new dry-run preview and retry only after the report confirms the original revision is intact."
+                ),
+            ) from error
+        finally:
+            if staging_root is not None:
+                shutil.rmtree(staging_root, ignore_errors=True)
+            with self._catalog_cache_lock:
+                self._public_adventures_cache_signature = None
+                self._public_adventures_cache = None
 
     def select(
         self,

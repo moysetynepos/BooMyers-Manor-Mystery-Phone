@@ -2495,6 +2495,57 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 "text/plain; charset=utf-8",
                 "prepared-adventure-support-report.txt",
             )
+        repair_report_match = re.fullmatch(
+            r"/api/prepared-adventures/ambience-repair/reports/"
+            r"([0-9a-f]{32}\.txt)",
+            path,
+        )
+        if repair_report_match:
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(
+                    503,
+                    "No installed ambience repair reports are available.",
+                    code="ambience_repair_report_unavailable",
+                )
+            report_root = Path(producer.ambience_repair_reports_root)
+            report_filename = repair_report_match.group(1)
+            try:
+                resolved_root = report_root.resolve(strict=True)
+                report_path = next(
+                    (
+                        candidate
+                        for candidate in resolved_root.glob(
+                            "[0-9a-f]" * 32 + ".txt"
+                        )
+                        if candidate.name == report_filename
+                    ),
+                    None,
+                )
+                if report_path is None:
+                    raise FileNotFoundError
+                resolved_report = report_path.resolve(strict=True)
+                resolved_report.relative_to(resolved_root)
+                if not resolved_report.is_file():
+                    raise FileNotFoundError
+                content = resolved_report.read_bytes()
+            except FileNotFoundError:
+                return self._send_error(
+                    404,
+                    "That installed ambience repair report is not available.",
+                    code="ambience_repair_report_not_found",
+                )
+            except (OSError, ValueError):
+                return self._send_error(
+                    503,
+                    "The installed ambience repair report could not be read safely.",
+                    code="ambience_repair_report_unreadable",
+                )
+            return self._send_bytes(
+                200,
+                content,
+                "text/plain; charset=utf-8",
+            )
         fixture_match = re.fullmatch(r"/api/boomyers/fixture\.zip", path)
         if fixture_match:
             self._mobile_application()
@@ -3549,6 +3600,90 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 "code": "paid_foley_generation_removed",
                 "next_action": "Select an existing locally prepared Foley recording.",
             })
+        if path in {
+            "/api/prepared-adventures/ambience-repair/preview",
+            "/api/prepared-adventures/ambience-repair/apply",
+        }:
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(
+                    503,
+                    "Offline installed-story repair is unavailable.",
+                    code="ambience_repair_unavailable",
+                )
+            try:
+                body = self._json_body(
+                    maximum=prepared_adventures.MAX_JSON_BYTES
+                )
+                expected_fields = {
+                    "adventure_id",
+                    "revision",
+                    "production",
+                    "confirmed_unmixed",
+                }
+                if path.endswith("/apply"):
+                    expected_fields.add("preview_hash")
+                if set(body) != expected_fields:
+                    raise BatchProductionError(
+                        "ambience_repair_request_invalid",
+                        "The installed ambience repair request contains unsupported or missing fields.",
+                        stage="request",
+                    )
+                common = {
+                    "adventure_id": body["adventure_id"],
+                    "revision": body["revision"],
+                    "production": body["production"],
+                    "confirmed_unmixed": body["confirmed_unmixed"],
+                }
+                if path.endswith("/preview"):
+                    result = producer.preview_installed_ambience_repair(
+                        **common
+                    )
+                else:
+                    result = producer.execute_installed_ambience_repair(
+                        **common,
+                        preview_hash=body["preview_hash"],
+                    )
+            except BatchProductionError as error:
+                status = (
+                    409
+                    if error.code in {
+                        "worker_busy",
+                        "ambience_repair_preview_stale",
+                        "ambience_repair_double_layer_blocked",
+                    }
+                    else 400
+                )
+                return self._send_json(status, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                    "details": error.details,
+                    "next_action": error.next_action,
+                })
+            except ValueError as error:
+                return self._send_json(400, {
+                    "error": str(error),
+                    "code": "ambience_repair_request_invalid",
+                    "stage": "request",
+                    "next_action": (
+                        "Correct the selected adventure revision and production JSON, then run the dry-run preview again."
+                    ),
+                })
+            except OSError as error:
+                LOG.error(
+                    "Installed ambience repair request failed stage=request error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_json(503, {
+                    "error": "Installed ambience repair could not read or save local files.",
+                    "code": "ambience_repair_storage_failed",
+                    "stage": "request",
+                    "next_action": (
+                        "Keep the installed story unchanged, check local storage, and download the ambience repair report."
+                    ),
+                })
+            return self._send_json(200, result)
         if path == "/api/batch-production/plan":
             if self.server.batch_producer is None:
                 return self._send_error(503, "Batch production is unavailable.")
