@@ -1,5 +1,10 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.62
+
+- Show clearer production progress and stop reasons, safely continue verified
+  interrupted jobs, and improve narrow-screen repair layouts.
+
 ## 0.1.61
 
 - Repair skipped looping ambience on installed stories without provider calls,

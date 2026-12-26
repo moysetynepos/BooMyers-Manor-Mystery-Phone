@@ -3139,6 +3139,33 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 "text/plain; charset=utf-8",
                 f"audio-production-plan-{batch_plan_report.group(1)[:12]}.txt",
             )
+        batch_continue_verification = re.fullmatch(
+            r"/api/batch-production/jobs/([a-f0-9]{32})/continue-verification",
+            path,
+        )
+        if batch_continue_verification:
+            if self.server.batch_producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            try:
+                verification = (
+                    self.server.batch_producer.verify_continue_job(
+                        batch_continue_verification.group(1)
+                    )
+                )
+            except BatchProductionError as error:
+                return self._send_json(409, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                    "next_action": error.next_action,
+                })
+            except (OSError, ValueError):
+                return self._send_error(
+                    503,
+                    "Saved production files could not be verified safely.",
+                    code="continue_verification_unavailable",
+                )
+            return self._send_json(200, verification)
         batch_job_match = re.fullmatch(
             r"/api/batch-production/jobs/([a-f0-9]{32})(?:/(report|import-report|package|progress|production-review-report))?",
             path,
@@ -4346,6 +4373,60 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     code="audition_unavailable",
                 )
             return self._send_json(202, audition)
+        batch_continue_match = re.fullmatch(
+            r"/api/batch-production/jobs/([a-f0-9]{32})/continue",
+            path,
+        )
+        if batch_continue_match:
+            if self.server.batch_producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            if not provider_execution_enabled(self.server.options):
+                return self._send_json(409, {
+                    "error": (
+                        "Live provider execution is disabled in this installation."
+                    ),
+                    "code": "provider_execution_disabled",
+                    "stage": "continue",
+                    "next_action": (
+                        "Enable approved audio production in the add-on options "
+                        "before continuing this paid job."
+                    ),
+                })
+            try:
+                body = self._json_body()
+                if not isinstance(body, dict) or set(body) != {
+                    "verification_token",
+                    "confirm_continue",
+                    "confirm_spend",
+                    "approved_plan_hash",
+                    "hard_request_limit",
+                }:
+                    raise BatchProductionError(
+                        "request_fields_invalid",
+                        "The Continue request contains missing or unsupported fields.",
+                        stage="continue",
+                    )
+                result = self.server.batch_producer.continue_job(
+                    batch_continue_match.group(1),
+                    verification_token=body.get("verification_token"),
+                    confirm_continue=body.get("confirm_continue"),
+                    confirm_spend=body.get("confirm_spend"),
+                    approved_plan_hash=body.get("approved_plan_hash"),
+                    hard_request_limit=body.get("hard_request_limit"),
+                )
+            except BatchProductionError as error:
+                return self._send_json(409, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                    "next_action": error.next_action,
+                })
+            except (OSError, ValueError):
+                return self._send_error(
+                    503,
+                    "The verified job could not be continued safely.",
+                )
+            return self._send_json(202, result)
         batch_action_match = re.fullmatch(
             r"/api/batch-production/jobs/([a-f0-9]{32})/(pause|resume|cancel)",
             path,

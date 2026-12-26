@@ -22,7 +22,7 @@ else:
     import prepared_fixture
 
 
-APPLICATION_VERSION = "0.1.61"
+APPLICATION_VERSION = "0.1.62"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 LOGGER = logging.getLogger("boomyers.mobile_interface")
 MAX_IMPORTED_PACKAGES = 8
