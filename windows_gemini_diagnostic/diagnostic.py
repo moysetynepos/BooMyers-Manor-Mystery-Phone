@@ -169,10 +169,7 @@ PUZZLE_STYLES = (
     "number_conversion",
     "investigative_discovery",
 )
-RESERVED_CODES = {
-    "0000", "0001", "0101", "0202", "0303", "0404", "0505",
-    "0666", "1895", "1939", "1940", "1999", "6369", "9999",
-}
+RESERVED_CODES = set()
 
 OPERATOR = {
     "name": "The Operator",
@@ -850,9 +847,7 @@ investigation dialogue; neither the transition, recap, proof, nor hints may
 introduce missing evidence. The victory ending must resolve the adventure;
 failure endings must show distinct, theme-appropriate consequences.
 
-Do not use a four-digit answer in this reserved set:
-{sorted(RESERVED_CODES)}. Also do not use any answer ending in 01, 02, 03,
-04, or 05. Answers must be distinct.
+Answers may use any four-digit code and must be distinct.
 
 Return ONLY valid JSON with this shape. Do not use markdown or add text outside
 the JSON:
@@ -1064,8 +1059,6 @@ def validate_full_mystery(
         if (
             not isinstance(answer, str)
             or re.fullmatch(r"[0-9]{4}", answer) is None
-            or answer in RESERVED_CODES
-            or answer.endswith(("01", "02", "03", "04", "05"))
             or answer in answers
         ):
             raise MysteryStructureError("invalid_answer")
@@ -1962,8 +1955,8 @@ The private proof must cite precisely the evidence IDs required, show the
 deduction, and explain uniqueness rather than merely claiming the puzzle is
 solvable. Include three ordered hint-design intentions: subtle observation,
 useful connection, clearer method (never the answer). Use valid puzzle labels
-from {', '.join(PUZZLE_STYLES)}. Never use reserved telephone control codes:
-{sorted(RESERVED_CODES)}, or answers ending in 01, 02, 03, 04, or 05.
+from {', '.join(PUZZLE_STYLES)}. Retired telephone control codes and historical theme dial assignments do not
+restrict puzzle answers.
 
 Return ONLY JSON matching this shape:
 {{
@@ -3074,8 +3067,6 @@ def _valid_pipeline_answer(answer, answers):
     return (
         isinstance(answer, str)
         and re.fullmatch(r"[0-9]{4}", answer) is not None
-        and answer not in RESERVED_CODES
-        and not answer.endswith(("01", "02", "03", "04", "05"))
         and answer not in answers
     )
 

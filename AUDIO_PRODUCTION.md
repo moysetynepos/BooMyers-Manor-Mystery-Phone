@@ -271,13 +271,14 @@ stored with that pending transition.
 
 An authored `sound_puzzle` may reference a `puzzle_sound` asset, exactly four
 event-count groups from one to nine, and a spoken recovery. The counts must
-concatenate to the stage's unique, non-reserved four-digit answer. The engine
+concatenate to the stage's unique four-digit answer. Historical theme dial
+assignments and retired control codes do not restrict puzzle answers. The engine
 renders the same count sequence each time, pins its asset revision, and gives
 the answer-blind reviewer the player-available evidence without its intended
 answer or solution proof. A supplementary `countable_audio_clue` may instead
 contain one to four groups and contribute only part of a wider spoken
-reasoning puzzle; the other evidence must still establish a unique,
-non-reserved answer. The production request receives a compact relevant
+reasoning puzzle; the other evidence must still establish a unique answer. The
+production request receives a compact relevant
 catalogue and cue contract; the modular Puzzle Designer receives approved
 puzzle-safe assets and fixes essential evidence before the Radio Drama Writer
 writes dialogue. The writer cannot change that evidence, and the answer-blind

@@ -1421,12 +1421,9 @@ DIFFICULTY_PROFILES = {
     for level, standard in puzzle_quality.DIFFICULTY_STANDARDS.items()
 }
 
-RESERVED_CODES = set(
-    ["0000", "0101", "0202", "0303", "9999"]
-    + ["0001", "0404", "0505"]
-    + list(EASTER_EGGS.keys())
-    + [f"{t}0{d}" for t in list(THEMES.keys()) + ["50"] for d in range(1, 6)]
-)
+# Kept as a compatibility constant for callers that pass it to quality helpers.
+# The Telephone now sends controls as named actions, so no four-digit answer is reserved.
+RESERVED_CODES = set()
 
 
 def _profile_string(value, maximum):
@@ -6134,7 +6131,9 @@ def record_gameplay_notification(job_id, outcome, used_fallback=False):
 
 
 
-def _replay_duplicate_gameplay_action(state, code, output_wav):
+def _replay_duplicate_gameplay_action(
+    state, code, output_wav, *, include_hint=True
+):
     if not isinstance(state, dict) or state.get("game_mode") == "christmas":
         return False
     transition = state.get("last_transition")
@@ -6167,7 +6166,8 @@ def _replay_duplicate_gameplay_action(state, code, output_wav):
         and source_stage == current_stage
     )
     is_duplicate_hint = (
-        transition.get("action") == "hint"
+        include_hint
+        and transition.get("action") == "hint"
         and source_stage == current_stage
     )
     if not (
@@ -6211,12 +6211,22 @@ def _replay_duplicate_gameplay_action(state, code, output_wav):
     return True
 
 
-def _replay_unnotified_transition(state, code, output_wav):
-    if code in {"0000", "0202", "0404", "0505", "9999"} or _is_new_game_code(
-        code
+def _replay_unnotified_transition(
+    state, code, output_wav, *, answer_action=False
+):
+    if not answer_action and (
+        code in {"0000", "0202", "0404", "0505", "9999"}
+        or _is_new_game_code(code)
     ):
         return False
     transition = state.get("last_transition") if isinstance(state, dict) else None
+    if answer_action and (
+        not isinstance(transition, dict)
+        or transition.get("action")
+        not in {"correct_answer", "incorrect_answer"}
+        or transition.get("action_code") != code
+    ):
+        return False
     if (
         not isinstance(transition, dict)
         or transition.get("phase") != "state_committed"
@@ -6458,7 +6468,6 @@ def validate_case_data(
         raise ValueError(f"the case must contain exactly {expected_stage_count} stages")
 
     answers = set()
-    reserved_suffixes = ("01", "02", "03", "04", "05")
     audio_puzzle_count = 0
     for index, stage in enumerate(stages, start=1):
         if (
@@ -6479,8 +6488,6 @@ def validate_case_data(
             raise ValueError(
                 f"stage {index} puzzle mechanic ID must be a lowercase slug up to 80 characters"
             )
-        if answer in RESERVED_CODES or answer.endswith(reserved_suffixes):
-            raise ValueError(f"stage {index} answer uses a reserved telephone code")
         if answer in answers:
             raise ValueError(f"stage {index} repeats an earlier answer")
         sound_puzzle = stage.get("sound_puzzle")
@@ -6980,7 +6987,6 @@ def _case_validation_failure_category(error):
         ("the response must be a json object", "case_response_not_object"),
         ("is missing or out of order", "stage_numbering_invalid"),
         ("answer must be a four-digit string", "stage_answer_format_invalid"),
-        ("answer uses a reserved telephone code", "stage_answer_reserved"),
         ("repeats an earlier answer", "stage_answer_duplicate"),
         ("unsupported puzzle style", "stage_mechanism_invalid"),
         ("proof must show the exact derived answer", "stage_solvability_proof_invalid"),
@@ -8241,7 +8247,7 @@ characters remain allowed:{_history_context(recent_history)}
 ADULT PUZZLE QUALITY RULES (CRITICAL):
 1. Every stage MUST have a 4-digit numeric string answer ("0000" to "9999").
 2. Every stage MUST use a different answer; never repeat an answer from an earlier stage.
-3. NEVER use any of these reserved codes as an answer: {sorted(RESERVED_CODES)} or any code ending in 01, 02, 03, 04, or 05.
+3. Use any unique four-digit answer that fits the puzzle; retired telephone controls and historical theme dial assignments are not answer restrictions.
 4. Players must discover each answer through meaningful observation, recognition, reasoning, or
 deduction. Never directly state the complete answer in ordinary clue dialogue, repeatedly tell
 players what to dial, or reduce a puzzle to copying digits or following elementary instructions.
@@ -8888,7 +8894,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
                 api_key = get_api_key()
                 render_response(
                     api_key,
-                    op_text="Switchboard here. I am afraid there is no recent recording on the reel yet. Dial zero, zero, zero, zero to open the directory."
+                    op_text="Switchboard here. I am afraid there is no recent recording on the reel yet. Return to The Telephone's Adventure Library to choose a case."
                 )
         elif state and state.get("active"):
             _replay_current_stage(state, output_wav)
@@ -8896,7 +8902,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
             api_key = get_api_key()
             render_response(
                 api_key,
-                op_text="Switchboard here. I am afraid there is no recent recording on the reel yet. Dial zero, zero, zero, zero to open the directory."
+                op_text="Switchboard here. I am afraid there is no recent recording on the reel yet. Return to The Telephone's Adventure Library to choose a case."
             )
             LOGGER.info("Replay recording unavailable; directory guidance prepared.")
         return
@@ -8923,24 +8929,9 @@ def _handle_dial_experimental(raw_code, output_wav=None):
     if code == "0000":
 
         menu_text = (
-            "Good evening. The private exchange is at your service. "
-            "Have your printed Switchboard Directory and a pen and notepad handy! "
-            "The telephone-letter mapping is two A, B, C; three D, E, F; four G, H, I; "
-            "five J, K, L; six M, N, O; seven P, Q, R, S; eight T, U, V; and nine W, X, Y, Z. "
-            "Zero and one have no letters. "
-            "For a no-internet telephone test, dial zero, zero, zero, one. "
-            "Dial zero, four, zero, four to pause an active case, and zero, five, zero, five to resume it. "
-            "For a theme, dial its two digits, then zero, then a difficulty from one to five. "
-            "Eleven to thirteen are Christmas mysteries; twenty-one to twenty-nine are Pirates, The Fog, "
-            "Stephen King, League of Gentlemen or Psychoville, Haunted Mansion, Haunted Seaside Pier, "
-            "Village That Vanished, Silent Hill, or Resident Evil. "
-            "Thirty-one to thirty-six are Sherlock Holmes, Murdoch Mysteries, Agatha Christie, "
-            "the Manor Cat Caper, Murder on the Midnight Crossing, or Great British Cat Conspiracy. "
-            "Forty-one to forty-seven are Wartime Wireless, Haunted Hotel, Hammer Horror, Village Caper, "
-            "The House Is Calling, The Last Shift, or Midnight Conservatory. "
-            "Fifty-oh-one through fifty-oh-five select a Random Surprise. "
-            "The final digit selects difficulty: one Easy, two Casual, three Moderate, four Hard, or five Expert. "
-            "Dial zero, two, zero, two to replay the last recording."
+            "Use The Telephone's Adventure Library to choose a story. "
+            "Replay, Hint, Recap, Pause, Resume, and Give Up are available as "
+            "on-screen controls during an adventure."
         )
         if state and state.get("active"):
             _begin_gameplay_transition(
@@ -8958,7 +8949,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
     if code == "0404":
 
         if state and state.get("active"):
-            message = "Your case is safely paused. Dial zero, five, zero, five whenever you are ready to resume."
+            message = "Your case is safely paused. Use Resume in The Telephone whenever you are ready."
             _begin_gameplay_transition(
                 state,
                 "pause",
@@ -8968,7 +8959,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
                 output_wav,
             )
         else:
-            message = "There is no active case to pause. Dial zero, zero, zero, zero for the directory."
+            message = "There is no active case to pause. Return to The Telephone's Adventure Library."
             render_response(api_key, op_text=message)
         return
 
@@ -8977,7 +8968,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
         if state and state.get("terminal_outcome") in {"success", "failure"}:
             render_response(
                 api_key,
-                op_text="That case is closed. Dial zero, zero, zero, zero for the directory, or select a new case from your printed card."
+                op_text="That case is closed. Return to The Telephone's Adventure Library to select another case."
             )
             return
         if state:
@@ -9006,7 +8997,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
         else:
             render_response(
                 api_key,
-                op_text="There is no paused case to resume. Dial zero, zero, zero, zero for the directory."
+                op_text="There is no paused case to resume. Return to The Telephone's Adventure Library."
             )
         return
 
@@ -9061,7 +9052,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
             api_key,
             op_text=(
                 "Switchboard here. You do not have an active case on the line right now. "
-                "Dial zero, zero, zero, zero to hear the directory, or dial a four-digit theme code from your printed card."
+                "Return to The Telephone's Adventure Library to select an available case."
             )
         )
         return
@@ -9234,7 +9225,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
             chance_word = "chance" if next_lives == 1 else "chances"
             op_warn = (
                 f"Not quite—that line didn't connect. You have {next_lives} "
-                f"{chance_word} left on this clue, or dial zero-one-zero-one for a hint. Wait—listen to the line!"
+                f"{chance_word} left on this clue, or use Hint in The Telephone. Wait—listen to the line!"
             )
             _begin_gameplay_transition(
                 state,
@@ -9756,12 +9747,27 @@ def _mobile_action_was_committed(state, action_id):
     return False
 
 
-def handle_mobile_action(raw_code, action_id, *, output_wav=None):
-    """Run one browser action through the ordinary transactional dial engine."""
+def handle_mobile_action(action, action_id, *, answer=None, output_wav=None):
+    """Run one named Telephone action through the prepared transaction engine."""
     if not isinstance(action_id, str) or not re.fullmatch(
         r"[0-9a-f]{32}", action_id
     ):
         raise ValueError("A valid mobile action identity is required.")
+    if not isinstance(action, str) or action not in {
+        "answer",
+        "hint",
+        "replay",
+        "recap",
+        "pause",
+        "resume",
+        "end",
+    }:
+        raise ValueError("A supported Telephone action is required.")
+    if action == "answer":
+        if not isinstance(answer, str) or not re.fullmatch(r"\d{4}", answer):
+            raise ValueError("A four-digit puzzle answer is required.")
+    elif answer is not None:
+        raise ValueError("Only answer actions may include puzzle digits.")
     output_wav = output_wav or OUTPUT_WAV
     with GAMEPLAY_STATE_LOCK:
         state = load_state()
@@ -9782,7 +9788,13 @@ def handle_mobile_action(raw_code, action_id, *, output_wav=None):
         MOBILE_ACTION_CONTEXT.action_id = action_id
         try:
             return {
-                "success": bool(handle_dial(raw_code, output_wav)),
+                "success": bool(
+                    _run_prepared_action(
+                        answer if action == "answer" else "",
+                        output_wav,
+                        action,
+                    )
+                ),
                 "duplicate": False,
             }
         finally:
@@ -9820,14 +9832,16 @@ def start_prepared_adventure(
                 output_wav,
                 code="active_adventure_conflict",
                 next_action=(
-                    "Resume the saved adventure with 0505 or explicitly end it "
-                    "with 9999 before selecting another."
+                    "Resume or deliberately end the current adventure from "
+                    "The Telephone before selecting another."
                 ),
                 field="gameplay_state",
                 expected="no active or paused adventure",
                 actual="an adventure is already in progress",
                 state=state,
             )
+
+
         selection = select_prepared_adventure(
             adventure_id=adventure_id,
             allow_played=allow_replay,
@@ -9864,6 +9878,9 @@ def start_prepared_adventure(
                     MOBILE_ACTION_CONTEXT.action_id = previous_action_id
 
 
+def handle_dial(raw_code, output_wav=None):
+    """Evaluate a raw four-digit puzzle answer."""
+    return _run_prepared_action(raw_code, output_wav or OUTPUT_WAV, None)
 
 
 
@@ -9905,7 +9922,7 @@ def _prepared_selection_for_dial(theme_code, difficulty):
             field="metadata.theme_id",
             expected="active canonical theme",
             actual="retired or disabled theme",
-            next_action="Choose an active theme code; reserved retired codes are not reassigned.",
+            next_action="Choose an active theme from The Telephone's Adventure Library; retired themes remain unavailable.",
             stage="gameplay_selection",
         )
     selection = select_prepared_adventure(
@@ -9926,24 +9943,9 @@ def _prepared_selection_for_dial(theme_code, difficulty):
     return selection, None
 
 
-def _handle_prepared_dial(raw_code, output_wav):
-    code = str(raw_code).strip().upper()
-    if code == "0001":
-        if not _validate_wav(DEMO_AUDIO):
-            return _prepared_unavailable(
-                output_wav,
-                code="demo_recording_invalid",
-                field="bundled demo recording",
-                expected="valid local telephone WAV",
-                actual="missing or invalid recording",
-                next_action="Restore the bundled demo recording and retry.",
-            )
-        copy_audio(DEMO_AUDIO, output_wav)
-        if not _validate_wav(output_wav):
-            raise RuntimeError("The bundled demo output failed WAV validation.")
-        if output_wav != OUTPUT_WAV:
-            copy_audio(output_wav, OUTPUT_WAV)
-        return True
+def _handle_prepared_dial(raw_code, output_wav, *, mobile_action=None):
+    action = mobile_action or "answer"
+    code = str(raw_code).strip().upper() if action == "answer" else ""
 
     state = load_state()
     if (
@@ -9965,7 +9967,7 @@ def _handle_prepared_dial(raw_code, output_wav):
         )
 
     pending = state.get("pending_transition") if isinstance(state, dict) else None
-    if isinstance(pending, dict) and code != "0202":
+    if isinstance(pending, dict) and action != "replay":
         try:
             _finish_pending_gameplay_transition(state, output_wav)
             return True
@@ -9986,12 +9988,18 @@ def _handle_prepared_dial(raw_code, output_wav):
             )
 
     try:
-        if _replay_unnotified_transition(state, code, output_wav):
-            return True
-        if code not in {"0202", "0505"} and _replay_duplicate_gameplay_action(
-            state, code, output_wav
-        ):
-            return True
+        if action == "answer":
+            if mobile_action is None and _replay_unnotified_transition(
+                state, code, output_wav, answer_action=True
+            ):
+                return True
+            if _replay_duplicate_gameplay_action(
+                state,
+                code,
+                output_wav,
+                include_hint=False,
+            ):
+                return True
     except (OSError, RuntimeError, ValueError) as error:
         return _prepared_unavailable(
             output_wav,
@@ -10003,7 +10011,7 @@ def _handle_prepared_dial(raw_code, output_wav):
             state=state,
         )
 
-    if code == "0202":
+    if action == "replay":
         if isinstance(state, dict) and state.get("game_mode") == "prepared":
             stage_index = state.get("current_stage")
             case = state.get("case")
@@ -10053,40 +10061,7 @@ def _handle_prepared_dial(raw_code, output_wav):
             actual="no recent prepared recording",
         )
 
-    if code == "0000":
-        if isinstance(state, dict) and state.get("game_mode") == "prepared":
-            stage_number = state.get("current_stage", 0) + 1
-            if state.get("active"):
-                try:
-                    _begin_gameplay_transition(
-                        state,
-                        "directory",
-                        code,
-                        {"active": False},
-                        {"kind": "prepared", "event_id": "directory"},
-                        output_wav,
-                    )
-                    return True
-                except prepared_adventures.PreparedAdventureError as error:
-                    _write_prepared_failure_report(error, state)
-                    raise
-            try:
-                return _play_prepared_event(state, "directory", output_wav)
-            except prepared_adventures.PreparedAdventureError as error:
-                return _prepared_unavailable(
-                    output_wav,
-                    state=state,
-                    error=error,
-                )
-        return _prepared_unavailable(
-            output_wav,
-            code="no_active_adventure",
-            field="gameplay_state",
-            expected="active prepared adventure",
-            actual="no adventure is active",
-        )
-
-    if code == "0404":
+    if action == "pause":
         if (
             isinstance(state, dict)
             and state.get("game_mode") == "prepared"
@@ -10096,7 +10071,7 @@ def _handle_prepared_dial(raw_code, output_wav):
                 _begin_gameplay_transition(
                     state,
                     "pause",
-                    code,
+                    action,
                     {"active": False},
                     {"kind": "prepared", "event_id": "pause"},
                     output_wav,
@@ -10114,7 +10089,7 @@ def _handle_prepared_dial(raw_code, output_wav):
             state=state,
         )
 
-    if code == "0505":
+    if action == "resume":
         if (
             isinstance(state, dict)
             and state.get("game_mode") == "prepared"
@@ -10125,7 +10100,7 @@ def _handle_prepared_dial(raw_code, output_wav):
                 _begin_gameplay_transition(
                     state,
                     "resume",
-                    code,
+                    action,
                     {"active": True} if not state.get("active") else {},
                     {"kind": "prepared", "event_id": f"resume:{stage_number}"},
                     output_wav,
@@ -10143,7 +10118,7 @@ def _handle_prepared_dial(raw_code, output_wav):
             state=state,
         )
 
-    if code == "9999":
+    if action == "end":
         if (
             isinstance(state, dict)
             and state.get("game_mode") == "prepared"
@@ -10154,7 +10129,7 @@ def _handle_prepared_dial(raw_code, output_wav):
                 _begin_gameplay_transition(
                     state,
                     "give_up",
-                    code,
+                    action,
                     {
                         "active": False,
                         "terminal_outcome": "failure",
@@ -10199,7 +10174,7 @@ def _handle_prepared_dial(raw_code, output_wav):
                 state=state,
             )
         stage_number = stage_index + 1
-        if code == "0101":
+        if action == "hint":
             stage = stages[stage_number - 1]
             hints = stage["hints"]
             hint_index = min(state.get("hint_index", 0), len(hints) - 1)
@@ -10216,7 +10191,7 @@ def _handle_prepared_dial(raw_code, output_wav):
                 _begin_gameplay_transition(
                     state,
                     "hint",
-                    code,
+                    action,
                     {
                         "hint_index": next_hint,
                         "hints_used_on_stage": next_hints_used,
@@ -10231,7 +10206,7 @@ def _handle_prepared_dial(raw_code, output_wav):
             except prepared_adventures.PreparedAdventureError as error:
                 _write_prepared_failure_report(error, state)
                 raise
-        if code == "0303":
+        if action == "recap":
             try:
                 return _play_prepared_event(
                     state, f"recap:{stage_number}", output_wav
@@ -10242,21 +10217,8 @@ def _handle_prepared_dial(raw_code, output_wav):
                     state=state,
                     error=error,
                 )
-        if _is_new_game_code(code):
-            return _prepared_unavailable(
-                output_wav,
-                code="active_adventure_conflict",
-                next_action=(
-                    "Resume this adventure with 0505 or explicitly end it with "
-                    "9999 before selecting another."
-                ),
-                field="gameplay_state",
-                expected="no active adventure",
-                actual="the current adventure is active",
-                state=state,
-            )
         stage = stages[stage_number - 1]
-        if code == stage["answer"]:
+        if action == "answer" and code == stage["answer"]:
             next_index = state["current_stage"] + 1
             if next_index >= len(stages):
                 event_id = "ending:success"
@@ -10288,7 +10250,7 @@ def _handle_prepared_dial(raw_code, output_wav):
             except prepared_adventures.PreparedAdventureError as error:
                 _write_prepared_failure_report(error, state)
                 raise
-        if re.fullmatch(r"\d{4}", code):
+        if action == "answer" and re.fullmatch(r"\d{4}", code):
             next_lives = state["lives_left"] - 1
             if next_lives <= 0:
                 event_id = f"ending:failure:{stage_number}"
@@ -10319,7 +10281,11 @@ def _handle_prepared_dial(raw_code, output_wav):
                 _write_prepared_failure_report(error, state)
                 raise
 
-    match = re.fullmatch(r"(\d{2})0([1-5])", code)
+    match = (
+        re.fullmatch(r"(\d{2})0([1-5])", code)
+        if action == "answer"
+        else None
+    )
     if match:
         if isinstance(state, dict) and state.get("terminal_outcome") not in {
             "success", "failure"
@@ -10328,8 +10294,8 @@ def _handle_prepared_dial(raw_code, output_wav):
                 output_wav,
                 code="active_adventure_conflict",
                 next_action=(
-                    "Resume the saved adventure with 0505 or explicitly end it "
-                    "with 9999 before selecting another."
+                    "Resume or deliberately end the current adventure from "
+                    "The Telephone before selecting another."
                 ),
                 field="gameplay_state",
                 expected="no active or paused adventure",
@@ -10362,12 +10328,15 @@ def _handle_prepared_dial(raw_code, output_wav):
     )
 
 
-def handle_dial(raw_code, output_wav=None):
-    """Normal gameplay always uses locally prepared adventures."""
+def _run_prepared_action(raw_code, output_wav, mobile_action):
     output_wav = output_wav or OUTPUT_WAV
     with GAMEPLAY_STATE_LOCK:
         try:
-            return _handle_prepared_dial(raw_code, output_wav)
+            return _handle_prepared_dial(
+                raw_code,
+                output_wav,
+                mobile_action=mobile_action,
+            )
         except prepared_adventures.PreparedAdventureError as error:
             try:
                 state = load_state()

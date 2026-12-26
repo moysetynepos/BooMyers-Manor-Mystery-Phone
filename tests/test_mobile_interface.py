@@ -1409,7 +1409,137 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.assertEqual(advanced_state["lives_left"], 5)
         self.assertEqual(self.provider_calls, [])
 
-    def test_reserved_keypad_codes_cannot_dispatch_controls_and_wrong_answers_cost_a_life(self):
+    def test_retired_codes_import_and_solve_as_answers_without_running_controls(self):
+        released_codes = (
+            "0000",
+            "0001",
+            "0101",
+            "0202",
+            "0303",
+            "0404",
+            "0505",
+            "9999",
+            "0666",
+            "1939",
+            "1895",
+            "1940",
+            "1999",
+            "6369",
+            "1101",
+            "1405",
+            "8000",
+            "8002",
+            "8123",
+            "8765",
+            "8766",
+            "5555",
+            "9998",
+        )
+        for index, answer in enumerate(released_codes):
+            adventure_id = f"released-answer-{index:02d}"
+            package = build_fixture_package(
+                self.root / f"{adventure_id}.zip",
+                adventure_id=adventure_id,
+                answer_codes=(answer, "7319"),
+            )
+            imported = self.store.import_packages([package])[0]
+            self.assertEqual(
+                imported["import_operation_status"],
+                "imported",
+                msg=answer,
+            )
+            self.assertEqual(imported["playback_readiness"], "ready")
+
+            before = self.application.state()
+            started = self.application.act({
+                "action": "start",
+                "action_id": uuid.uuid4().hex,
+                "state_version": before["state_version"],
+                "adventure_id": adventure_id,
+                "allow_replay": False,
+            })
+            submitted = self.application.act({
+                "action": "answer",
+                "action_id": uuid.uuid4().hex,
+                "state_version": started["state"]["state_version"],
+                "answer": answer,
+            })
+            self.assertEqual(
+                submitted["state"]["active_adventure"]["status"],
+                "active",
+                msg=answer,
+            )
+            state = self.application.engine.load_state()
+            self.assertEqual(state["current_stage"], 1, msg=answer)
+            self.assertEqual(state["lives_left"], state["max_lives"])
+            self.assertEqual(state["hint_index"], 0)
+            self.assertEqual(state["hints_used_on_stage"], 0)
+            self.assertEqual(self.provider_calls, [])
+
+            self.application.act({
+                "action": "answer",
+                "action_id": uuid.uuid4().hex,
+                "state_version": submitted["state"]["state_version"],
+                "answer": "7319",
+            })
+
+    def test_named_controls_remain_independent_on_retired_control_answers(self):
+        for index, answer in enumerate(("0101", "0303", "1939")):
+            adventure_id = f"control-stage-{index:02d}"
+            package = build_fixture_package(
+                self.root / f"{adventure_id}.zip",
+                adventure_id=adventure_id,
+                answer_codes=(answer, "7319"),
+            )
+            self.store.import_packages([package])
+
+            def act(action, **extra):
+                current = self.application.state()
+                return self.application.act({
+                    "action": action,
+                    "action_id": uuid.uuid4().hex,
+                    "state_version": current["state_version"],
+                    **extra,
+                })
+
+            act("start", adventure_id=adventure_id, allow_replay=False)
+            initial = self.application.engine.load_state()
+            self.assertEqual(initial["current_stage"], 0)
+            self.assertEqual(initial["case"]["stages"][0]["answer"], answer)
+
+            with self.subTest(answer=answer, action="hint"):
+                hinted = act("hint")
+                self.assertEqual(
+                    hinted["state"]["active_adventure"]["hints_used_on_stage"],
+                    1,
+                )
+                self.assertEqual(
+                    self.application.engine.load_state()["current_stage"], 0
+                )
+            act("replay")
+            act("recap")
+            act("replay_hint", hint_number=1)
+            paused = act("pause")
+            self.assertEqual(
+                paused["state"]["active_adventure"]["status"], "paused"
+            )
+            with self.assertRaises(MobileInterfaceError) as raised:
+                act("answer", answer=answer)
+            self.assertEqual(raised.exception.code, "adventure_paused")
+            resumed = act("resume")
+            self.assertEqual(
+                resumed["state"]["active_adventure"]["status"], "active"
+            )
+            ended = act("end")
+            self.assertEqual(
+                ended["state"]["active_adventure"]["status"], "abandoned"
+            )
+            final_state = self.application.engine.load_state()
+            self.assertEqual(final_state["current_stage"], 0)
+            self.assertEqual(final_state["case"]["stages"][0]["answer"], answer)
+        self.assertEqual(self.provider_calls, [])
+
+    def test_wrong_answers_still_consume_one_life(self):
         before = self.application.state()
         started = self.application.act({
             "action": "start",
@@ -1418,18 +1548,6 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             "adventure_id": FIXTURE_ID,
             "allow_replay": False,
         })
-        saved = self.application.engine.load_state()
-
-        with self.assertRaises(MobileInterfaceError) as raised:
-            self.application.act({
-                "action": "answer",
-                "action_id": "7" * 32,
-                "state_version": started["state"]["state_version"],
-                "answer": "0000",
-            })
-        self.assertEqual(raised.exception.code, "reserved_answer_code")
-        self.assertEqual(self.application.engine.load_state(), saved)
-
         wrong = self.application.act({
             "action": "answer",
             "action_id": "8" * 32,
@@ -1998,7 +2116,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
 
         self.assertEqual(status, 200)
         self.assertEqual(pack["schema_version"], 1)
-        self.assertEqual(pack["application_version"], "0.1.62")
+        self.assertEqual(pack["application_version"], "0.1.63")
         self.assertIsInstance(pack["generated_at"], str)
         self.assertIsInstance(pack["showrunner_brief"], str)
         self.assertIsInstance(pack["history_summary"], dict)

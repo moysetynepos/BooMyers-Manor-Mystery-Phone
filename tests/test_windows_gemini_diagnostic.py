@@ -1282,12 +1282,7 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
 
     def test_full_mystery_requires_mechanism_variety_and_rejects_unknown_style(self):
         self.assertEqual(diagnostic.PUZZLE_STYLES, production_engine.PUZZLE_STYLES)
-        self.assertTrue(diagnostic.RESERVED_CODES <= production_engine.RESERVED_CODES)
-        self.assertTrue(all(
-            code in diagnostic.RESERVED_CODES
-            or code.endswith(("01", "02", "03", "04", "05"))
-            for code in production_engine.RESERVED_CODES
-        ))
+        self.assertEqual(diagnostic.RESERVED_CODES, set())
 
         case = valid_full_mystery()
         self.assertEqual(
@@ -1439,12 +1434,12 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             diagnostic.validate_full_mystery(case)
         self.assertEqual(raised.exception.category, "invalid_character_motivations")
 
-    def test_full_mystery_rejects_reserved_answers(self):
-        case = valid_full_mystery()
-        case["stages"][0]["answer"] = "1940"
-        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
-            diagnostic.validate_full_mystery(case)
-        self.assertEqual(raised.exception.category, "invalid_answer")
+    def test_retired_control_codes_are_valid_full_mystery_answers(self):
+        for answer in ("1939", "1940", "0101", "0303", "9999", "1405"):
+            with self.subTest(answer=answer):
+                self.assertTrue(
+                    diagnostic._valid_pipeline_answer(answer, set())
+                )
 
     def test_full_mystery_quota_failure_is_reported_without_retry_or_raw_error(self):
         calls = []

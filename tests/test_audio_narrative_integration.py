@@ -1568,7 +1568,7 @@ class AudioNarrativeIntegrationTests(unittest.TestCase):
         )
         wrong_answer_text = (
             "Not quite—that line didn't connect. You have 3 chances left on "
-            "this clue, or dial zero-one-zero-one for a hint."
+            "this clue, or use Hint in The Telephone."
         )
         lookup_order = []
         exact_lookup = self.library.find_reusable_speech

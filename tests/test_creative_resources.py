@@ -122,7 +122,7 @@ class CreativeResourceTests(unittest.TestCase):
             profile = creative_resources.THEME_PROFILES[theme_id]
             self.assertFalse(profile["selectable"])
             for difficulty_code in profile["difficulty_dial_codes"]:
-                self.assertIn(difficulty_code, engine.RESERVED_CODES)
+                self.assertNotIn(difficulty_code, engine.RESERVED_CODES)
                 self.assertFalse(engine._is_new_game_code(difficulty_code))
         self.assertEqual(len(expected) + 1, 26)
         self.assertEqual(
@@ -161,9 +161,11 @@ class CreativeResourceTests(unittest.TestCase):
                     profile["difficulty_dial_codes"], expected_difficulty_codes
                 )
                 self.assertFalse(set(expected_difficulty_codes) & command_codes)
-                self.assertTrue(set(expected_difficulty_codes).issubset(
-                    engine.RESERVED_CODES
-                ))
+                self.assertTrue(
+                    set(expected_difficulty_codes).isdisjoint(
+                        engine.RESERVED_CODES
+                    )
+                )
                 if profile["selectable"]:
                     self.assertTrue(all(
                         engine._is_new_game_code(code)
@@ -219,10 +221,10 @@ class CreativeResourceTests(unittest.TestCase):
         }
         self.assertEqual(len(all_selectable_codes), 100)
         self.assertFalse(all_selectable_codes & system_and_easter_egg_codes)
+        self.assertTrue(all_selectable_codes.isdisjoint(engine.RESERVED_CODES))
         self.assertTrue(all(
             re.fullmatch(r"\d{4}", code)
             and engine._is_new_game_code(code)
-            and code in engine.RESERVED_CODES
             for code in all_selectable_codes
         ))
         self.assertTrue(all(

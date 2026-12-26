@@ -782,8 +782,9 @@ STORY FOUNDATION:
 PUZZLE QUALITY CALIBRATION:
 {calibration}
 
-Never use reserved answers {sorted(reserved_codes)} or a four-digit answer
-ending in 01, 02, 03, 04, or 05. Use only supported style identifiers:
+Use any unique four-digit answer that fits the puzzle; retired telephone
+controls and historical theme dial assignments are not answer restrictions.
+Use only supported style identifiers:
 {_prompt_json(puzzle_quality.PUZZLE_MECHANISM_TAXONOMY)}.
 Use only supported reasoning-pattern identifiers:
 {_prompt_json(puzzle_quality.REASONING_PATTERN_TAXONOMY)}.
@@ -1427,7 +1428,6 @@ def _validate_puzzle_blueprint(
             not isinstance(answer, str)
             or re.fullmatch(r"[0-9]{4}", answer) is None
             or answer in reserved_codes
-            or answer.endswith(("01", "02", "03", "04", "05"))
             or answer in answers
             or not puzzle_quality.proof_contains_answer_digits(
                 puzzle["solvability_proof"], answer

@@ -58,6 +58,36 @@ class PuzzleQualityBenchmarkTests(unittest.TestCase):
                 else:
                     self.assertEqual(diagnostics[0], fixture["expected"])
 
+    def test_check_story_free_accepts_retired_control_and_service_codes(self):
+        accepted = next(
+            fixture
+            for fixture in BENCHMARK["puzzles"]
+            if fixture["expected"] == "accepted"
+        )
+        for answer in (
+            "1939",
+            "1895",
+            "1405",
+            "0101",
+            "0303",
+            "9999",
+            "8766",
+            "8123",
+        ):
+            with self.subTest(answer=answer):
+                stage = copy.deepcopy(accepted["stage"])
+                stage["answer"] = answer
+                stage["solvability_proof"] = (
+                    f"The spoken evidence derives the four-digit answer {answer}."
+                )
+                diagnostics = puzzle_quality.deterministic_quality_diagnostics(
+                    {"stages": [stage]},
+                    difficulty=accepted["difficulty"],
+                    reserved_codes=engine.RESERVED_CODES,
+                    check_variety=False,
+                )
+                self.assertEqual(diagnostics, [])
+
     def test_spoken_grid_and_read_aloud_clues_are_audio_suitable(self):
         stage = copy.deepcopy(next(
             fixture["stage"]

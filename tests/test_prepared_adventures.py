@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+import uuid
 import warnings
 import wave
 import zipfile
@@ -112,7 +113,7 @@ class PreparedAdventurePackageTests(unittest.TestCase):
         self.assertEqual(result["playback_readiness"], "not_ready")
         self.assertIsNone(self.store.select(adventure_id=FIXTURE_ID))
 
-    def test_invalid_audio_puzzle_review_and_reserved_answer_are_rejected(self):
+    def test_invalid_audio_puzzle_review_and_missing_requirements_are_rejected(self):
         variants = (
             ("missing-event.zip", {"missing_event": "stage:2"},
              "playback_event_missing"),
@@ -120,8 +121,6 @@ class PreparedAdventurePackageTests(unittest.TestCase):
              "playback_audio_format_invalid"),
             ("wrong-format.zip", {"wrong_format_event": "opening"},
              "playback_audio_format_invalid"),
-            ("reserved-answer.zip", {"reserved_answer": True},
-             "reserved_answer_collision"),
             ("missing-review.zip", {"missing_review": True},
              "review_requirement_missing"),
         )
@@ -132,6 +131,15 @@ class PreparedAdventurePackageTests(unittest.TestCase):
                 )[0]
                 self.assertEqual(self.failure_code(result), expected)
                 self.assertEqual(result["publication_status"], "not_published")
+
+        natural_codes = self.package(
+            "natural-codes.zip",
+            adventure_id="natural-answer-codes",
+            answer_codes=("1939", "1405"),
+        )
+        accepted = self.store.import_packages([natural_codes])[0]
+        self.assertEqual(accepted["import_operation_status"], "imported")
+        self.assertEqual(accepted["playback_readiness"], "ready")
 
         malformed = self.package("malformed-case-source.zip")
         malformed = _rewrite_adventure(
@@ -1328,6 +1336,15 @@ class PreparedGameplayIntegrationTests(unittest.TestCase):
             )
         ]
 
+    def _mobile_action(self, action):
+        result = engine.handle_mobile_action(
+            action,
+            uuid.uuid4().hex,
+            output_wav=str(self.output),
+        )
+        self.assertTrue(result["success"])
+        return result
+
     def test_full_gameplay_is_local_and_pins_revision_through_rollback_and_restart(self):
         first = build_fixture_package(
             self.root / "game-v1.zip", adventure_id=FIXTURE_ID
@@ -1367,13 +1384,6 @@ class PreparedGameplayIntegrationTests(unittest.TestCase):
             self.assertEqual(
                 engine.load_state()["prepared_adventure_id"], pinned_id
             )
-            before_conflict = dict(initial)
-            self.assertFalse(engine.handle_dial("2701", str(self.output)))
-            after_conflict = engine.load_state()
-            self.assertEqual(after_conflict["prepared_adventure_id"], pinned_id)
-            self.assertEqual(after_conflict["prepared_revision"], pinned_revision)
-            self.assertEqual(after_conflict["lives_left"], before_conflict["lives_left"])
-
             duplicate_job_audio = self.media / "123456789012.wav"
             self.assertTrue(
                 engine.handle_dial("5555", str(duplicate_job_audio))
@@ -1384,13 +1394,13 @@ class PreparedGameplayIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(engine.load_state()["lives_left"], 4)
             for expected_hint in (1, 2, 2):
-                self.assertTrue(engine.handle_dial("0101", str(self.output)))
+                self._mobile_action("hint")
                 self.assertEqual(engine.load_state()["hint_index"], expected_hint)
-            self.assertTrue(engine.handle_dial("0202", str(self.output)))
-            self.assertTrue(engine.handle_dial("0303", str(self.output)))
-            self.assertTrue(engine.handle_dial("0404", str(self.output)))
+            self._mobile_action("replay")
+            self._mobile_action("recap")
+            self._mobile_action("pause")
             self.assertFalse(engine.load_state()["active"])
-            self.assertTrue(engine.handle_dial("0505", str(self.output)))
+            self._mobile_action("resume")
             self.assertTrue(engine.handle_dial("2846", str(self.output)))
             state = engine.load_state()
             self.assertEqual(state["prepared_revision"], pinned_revision)
@@ -1407,7 +1417,7 @@ class PreparedGameplayIntegrationTests(unittest.TestCase):
             self.assertEqual(
                 engine.load_state()["prepared_adventure_id"], remaining_id
             )
-            self.assertTrue(engine.handle_dial("9999", str(self.output)))
+            self._mobile_action("end")
             self.assertEqual(engine.load_state()["terminal_outcome"], "failure")
 
             replay = engine.start_prepared_adventure(
@@ -1423,7 +1433,7 @@ class PreparedGameplayIntegrationTests(unittest.TestCase):
                     adventure_id=FIXTURE_ID, allow_played=True
                 )["revision"],
             )
-            self.assertTrue(engine.handle_dial("9999", str(self.output)))
+            self._mobile_action("end")
             self.assertEqual(engine.load_state()["terminal_outcome"], "failure")
 
         self.assertEqual(engine.load_state()["max_lives"], 5)
@@ -1454,7 +1464,7 @@ class PreparedGameplayIntegrationTests(unittest.TestCase):
         self.assertEqual(state["current_stage"], 0)
         self.assertEqual(state["lives_left"], 5)
         self.assertEqual(state["hints_used_on_stage"], 0)
-        self.assertTrue(engine.handle_dial("0101", str(self.output)))
+        self._mobile_action("hint")
         after_hint = engine.load_state()
         self.assertEqual(after_hint["hint_index"], 1)
         self.assertEqual(after_hint["hints_used_on_stage"], 1)
@@ -1463,7 +1473,7 @@ class PreparedGameplayIntegrationTests(unittest.TestCase):
         )
         self.assertNotEqual(hint_recording[4], expected_pcm)
 
-        self.assertTrue(engine.handle_dial("0202", str(self.output)))
+        self._mobile_action("replay")
         replayed_scene = _read_wav(self.output)
         state_after_replay = engine.load_state()
         self.assertEqual(replayed_scene, initial)
@@ -1475,7 +1485,7 @@ class PreparedGameplayIntegrationTests(unittest.TestCase):
         self.assertTrue(engine.handle_dial("1111", str(self.output)))
         after_wrong_answer = engine.load_state()
         self.assertEqual(after_wrong_answer["lives_left"], 4)
-        self.assertTrue(engine.handle_dial("0202", str(self.output)))
+        self._mobile_action("replay")
         self.assertEqual(_read_wav(self.output), initial)
         after_wrong_replay = engine.load_state()
         self.assertEqual(after_wrong_replay["lives_left"], 4)
@@ -1690,7 +1700,7 @@ class PreparedGameplayIntegrationTests(unittest.TestCase):
                 self.root / "prepared-adventure-support-report.txt"
             ).read_text(encoding="utf-8")
             self.assertIn("no_eligible_adventure", report)
-            self.assertTrue(engine.handle_dial("0001", str(self.output)))
+            self.assertFalse(engine.handle_dial("0001", str(self.output)))
             self.assertFalse(
                 engine.handle_dial("SURPRISE_CHRISTMAS", str(self.output))
             )

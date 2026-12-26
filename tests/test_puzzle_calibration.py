@@ -24,10 +24,6 @@ class PuzzleCalibrationTests(unittest.TestCase):
                 )
                 self.assertIn(reference["mechanism"], puzzle_quality.PUZZLE_MECHANISM_TAXONOMY)
                 self.assertEqual(len(reference["hints"]), 3)
-                self.assertNotIn(reference["answer"], engine.RESERVED_CODES)
-                self.assertFalse(reference["answer"].endswith(
-                    ("01", "02", "03", "04", "05")
-                ))
 
     def test_editorial_prose_audit_is_complete_and_matches_player_visible_facts(self):
         references_by_id = {

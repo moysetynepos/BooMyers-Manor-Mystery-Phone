@@ -431,7 +431,7 @@ older story-only, 3.1 comparison, default diagnostic, and voice tests also
 remain available. Do not run any comparison automatically.
 
 Automated checks enforce required fields and discovery order, exactly five
-distinct non-reserved four-digit answers, puzzle-to-story IDs, proof answer
+distinct four-digit answers, puzzle-to-story IDs, proof answer
 and evidence references, difficulty-specific evidence/step/dependency
 minimums, ordered derivation dependencies, cross-stage evidence references
 and labels, valid speaker tags and this diagnostic's own dialogue lengths

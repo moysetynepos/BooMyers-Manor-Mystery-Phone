@@ -1,5 +1,10 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.63
+
+- Release retired four-digit answer restrictions and route Telephone controls
+  through explicit gameplay actions.
+
 ## 0.1.62
 
 - Show clearer production progress and stop reasons, safely continue verified
