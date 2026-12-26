@@ -966,6 +966,20 @@ a { color: var(--brass-highlight); }
 .review-selection-controls { display: flex; flex-wrap: wrap; gap: 8px; }
 .review-selection-button, .review-toggle-button { min-height: 40px; }
 .phrase-review-card { display: grid; gap: 7px; padding: 12px; border: 1px solid #62513b; border-radius: 12px; background: #15110e; }
+.ambience-repair-preview,
+.ambience-repair-preview .review-item-card {
+  min-width: 0;
+  max-width: 100%;
+}
+.ambience-repair-asset-id,
+.ambience-repair-report-name {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.ambience-repair-report-name { white-space: normal; }
+.ambience-repair-notice { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .review-card-title-row { display: flex; min-width: 0; align-items: center; gap: 8px; }
 .review-card-title-row .body-copy { flex: 1 1 auto; min-width: 0; margin: 0; overflow-wrap: anywhere; }
 .review-checkbox-row { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 6px; color: var(--text-secondary); font-size: 12px; cursor: pointer; }
@@ -1257,6 +1271,22 @@ a { color: var(--brass-highlight); }
 }
 .dialog-actions .button { min-width: 112px; }
 .dialog-actions .button:first-child { margin-right: auto; }
+.application-dialog[open].repair-confirmation-dialog {
+  max-height: min(88dvh, 88vh);
+}
+.application-dialog[open].repair-confirmation-dialog .dialog-frame {
+  min-height: 0;
+}
+.application-dialog[open].repair-confirmation-dialog .dialog-content {
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.application-dialog[open].repair-confirmation-dialog .dialog-actions,
+.application-dialog[open].repair-confirmation-dialog .dialog-actions .button {
+  flex-shrink: 0;
+}
 .dialog-options { display: grid; gap: 8px; max-height: 47vh; overflow-y: auto; margin: 12px 0; }
 .dialog-option {
   display: flex;

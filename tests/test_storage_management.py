@@ -346,13 +346,11 @@ class StorageManagementTests(unittest.TestCase):
         package = self._package("cleanup-not-ready", "storage-not-ready")
         self.store.import_packages([package])
         job_id = "3" * 32
-        job = self._save_story_plan(
+        self._save_story_plan(
             job_id,
             "completed",
             paths={"import_status": "revision_conflict"},
         )
-        job["status"] = "completed"
-        self.producer._save_job(job)
         package_path = self.producer.packages_root / f"{job_id}.zip"
         shutil.copyfile(package, package_path)
 
@@ -1164,6 +1162,83 @@ class StorageManagementTests(unittest.TestCase):
             + (self.producer.jobs_root / f"{'b' * 32}.json").stat().st_size,
         )
         self.assertTrue(all(path.exists() for path in cache_files))
+
+    def test_continuable_interrupted_failed_job_keeps_all_referenced_caches_protected(self):
+        job_id = "f" * 32
+        limit_job_id = "e" * 32
+        speech_key = "1" * 64
+        music_key = "2" * 64
+        music_digest = "3" * 64
+        generated_key = "4" * 64
+        generated_digest = "5" * 64
+        plan = {
+            "speech_cache": {
+                "opening\0turn": {
+                    "key_sha256": speech_key,
+                    "master_sha256": "6" * 64,
+                    "telephone_sha256": "7" * 64,
+                },
+            },
+            "music_cache_by_cue": {
+                "0": {
+                    "key_sha256": music_key,
+                    "content_sha256": music_digest,
+                },
+            },
+            "reusable": {},
+            "tts_models": {},
+            "script": {},
+            "music": [],
+        }
+        self._save_story_plan(
+            job_id,
+            "failed",
+            plan,
+            mode="execute",
+            stop_reason_code="provider_timeout",
+            items={
+                generated_key: {"content_sha256": generated_digest},
+            },
+        )
+        self._save_story_plan(
+            limit_job_id,
+            "failed",
+            plan,
+            mode="execute",
+            stop_reason_code="request_limit_reached",
+        )
+        cache_files = [
+            (
+                self.producer.speech_cache_root
+                / f"{speech_key}.master.wav"
+            ),
+            self.producer.music_cache_root / f"{music_key}.wav",
+            self.producer.cache_root / f"{generated_digest}.audio",
+        ]
+        for path in cache_files:
+            path.write_bytes(b"saved production cache")
+        (self.producer.cache_root / f"{generated_key}.json").write_text(
+            json.dumps({
+                "content_sha256": generated_digest,
+                "filename": f"{generated_digest}.audio",
+            }),
+            encoding="utf-8",
+        )
+
+        report = self.manager.breakdown()
+        protected_jobs = {
+            item["job_id"]: item for item in report["protected_jobs"]
+        }
+        for protected_job_id in (job_id, limit_job_id):
+            with self.subTest(job_id=protected_job_id):
+                protected = protected_jobs[protected_job_id]
+                self.assertEqual(protected["status"], "failed")
+                self.assertTrue(protected["can_dismiss"])
+        self.assertEqual(
+            report["cleanup_actions"]["finished_caches"]["reclaimable_bytes"],
+            0,
+        )
+        self.assertTrue(all(path.is_file() for path in cache_files))
 
     def test_dismiss_stale_uncertain_story_unlocks_caches_without_touching_core_data(self):
         package = self._package("dismiss-installed.zip", "dismiss-installed")

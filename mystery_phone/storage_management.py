@@ -183,6 +183,11 @@ class StorageManager:
                                     or job.get("in_flight") is not None
                                     or has_uncertain_item
                                     or (
+                                        status == "failed"
+                                        and job.get("stop_reason_code")
+                                        in batch_producer.CONTINUABLE_STOP_REASON_CODES
+                                    )
+                                    or (
                                         isinstance(failure, dict)
                                         and failure.get("billing_uncertain") is True
                                     )

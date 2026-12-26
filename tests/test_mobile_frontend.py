@@ -607,6 +607,73 @@ for (const test of [
             r"\.review-bulk-message\s*\{[^}]*overflow-wrap:\s*anywhere",
         )
 
+    def test_production_continue_and_android_repair_layout_are_plain_english(self):
+        progress = _function_source("batchProgressMessage")
+        continue_dialog = _function_source("showContinueBatchDialog")
+        verify_continue = _function_source("verifyAndContinueBatchJob")
+        self.assertIn("Waiting to start...", progress)
+        self.assertIn("Step 1 of 3: Checking saved recordings", progress)
+        self.assertIn("Step 2 of 3: Recording new audio from Google", progress)
+        self.assertIn("Step 3 of 3: Mixing finished scenes & packaging", progress)
+        self.assertIn("continue-verification", verify_continue)
+        self.assertEqual(continue_dialog.count("setDialog({"), 1)
+        self.assertIn("billing_acknowledgement", continue_dialog)
+        self.assertIn("verified_clips", continue_dialog)
+        self.assertIn("remaining requests needed to finish", continue_dialog)
+        self.assertIn("verification_token", continue_dialog)
+        self.assertIn("hard_request_limit", continue_dialog)
+
+        self.assertIn("ambience-repair-asset-id", JAVASCRIPT)
+        self.assertIn("ambience-repair-report-name", JAVASCRIPT)
+        self.assertRegex(
+            STYLESHEET,
+            r"\.ambience-repair-preview,\s*"
+            r"\.ambience-repair-preview \.review-item-card\s*\{"
+            r"[^}]*min-width:\s*0[^}]*max-width:\s*100%",
+        )
+        for selector in (
+            r"\.ambience-repair-asset-id,\s*"
+            r"\.ambience-repair-report-name\s*\{",
+            r"\.ambience-repair-notice\s*\{",
+        ):
+            self.assertRegex(STYLESHEET, selector)
+        wrapping = re.search(
+            r"\.ambience-repair-asset-id,\s*"
+            r"\.ambience-repair-report-name\s*\{([^}]*)\}",
+            STYLESHEET,
+        )
+        self.assertIsNotNone(wrapping)
+        for property_name in (
+            "min-width: 0",
+            "max-width: 100%",
+            "overflow-wrap: anywhere",
+            "word-break: break-word",
+        ):
+            self.assertIn(property_name, wrapping.group(1))
+        self.assertRegex(
+            STYLESHEET,
+            r"\.application-dialog\[open\]\.repair-confirmation-dialog\s*\{"
+            r"[^}]*max-height:\s*min\(88dvh,\s*88vh\)",
+        )
+        self.assertRegex(
+            STYLESHEET,
+            r"\.dialog-frame\s*\{[^}]*display:\s*flex[^}]*"
+            r"flex-direction:\s*column",
+        )
+        self.assertRegex(
+            STYLESHEET,
+            r"\.application-dialog\[open\]\.repair-confirmation-dialog "
+            r"\.dialog-content\s*\{[^}]*min-height:\s*0[^}]*"
+            r"flex:\s*1 1 auto[^}]*overflow-y:\s*auto[^}]*"
+            r"-webkit-overflow-scrolling:\s*touch",
+        )
+        self.assertRegex(
+            STYLESHEET,
+            r"\.application-dialog\[open\]\.repair-confirmation-dialog "
+            r"\.dialog-actions[^}]*flex-shrink:\s*0",
+        )
+        self.assertIn("dialog:not([open]) { display: none; }", STYLESHEET)
+
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
     def test_sound_archive_exports_render_copyable_dialog_controls_in_node(self):
         source = r"""
@@ -1001,9 +1068,11 @@ for (const source of [
         self.assertIn("Recent story job", story)
         self.assertIn("View Review Report", story)
         self.assertIn("viewJsonReport", story)
-        self.assertIn("Remaining work", story)
-        self.assertIn("Completed / cached", story)
-        self.assertIn("Requests used", story)
+        self.assertIn("Paid requests sent", story)
+        self.assertIn("Story pieces ready", story)
+        self.assertIn("batchJob.story_piece_helper_note", story)
+        self.assertIn("Continue Interrupted Production", story)
+        self.assertIn("Mixing scenes:", JAVASCRIPT)
         self.assertIn("Import Saved Package", story)
         self.assertIn("More Tools & Exports", production)
         self.assertIn("Export Adventure & Puzzle History (JSON)", production)
@@ -2466,7 +2535,8 @@ vm.runInContext(__DOWNLOAD_LINK__, context);
             JAVASCRIPT,
         )
         self.assertIn("batchJob.failure_summary", render_batch)
-        self.assertIn('"Remaining work"', render_batch)
+        self.assertIn('"Paid requests sent"', render_batch)
+        self.assertIn('"Story pieces ready"', render_batch)
         self.assertIn("job.adventure_title || job.adventure_id || job.package_id", render_batch)
         self.assertNotRegex(
             JAVASCRIPT,
@@ -2764,6 +2834,16 @@ const review = {
   requests_counted: 62,
   requests_started: 62,
   max_provider_requests: 73,
+  progress_message: "Step 3 of 3: Mixing finished scenes & packaging · Mixing scenes: 24 of 57 ready",
+  paid_requests_sent: 42,
+  approved_billable_requests: 89,
+  story_pieces_ready: 120,
+  story_pieces_total: 208,
+  story_pieces_newly_recorded: 61,
+  story_pieces_cached: 59,
+  story_pieces_remaining: 88,
+  story_piece_breakdown_available: true,
+  story_piece_helper_note: "Story pieces count every individual line, cached replay, and two-speaker scene line; grouped two-speaker lines can use one paid request.",
   remaining_items: 11,
   remaining_speech_items: 1,
   remaining_music_items: 10,
@@ -2837,13 +2917,26 @@ const reportActionRow = __REPORT_ACTION_ROW__;
 const batchRemainingWorkText = __BATCH_REMAINING_WORK_TEXT__;
 const batchResumeRequestBudget = __BATCH_RESUME_REQUEST_BUDGET__;
 const batchCompletedWorkText = __BATCH_COMPLETED_WORK_TEXT__;
+const batchSafeCount = __BATCH_SAFE_COUNT__;
+const batchProgressMessage = __BATCH_PROGRESS_MESSAGE__;
+const batchJobStatusText = __BATCH_JOB_STATUS_TEXT__;
 const selectedBatchMode = __SELECTED_BATCH_MODE__;
 const renderBatch = __RENDER_BATCH__;
 const viewJsonReport = __VIEW_JSON_REPORT__;
-vm.runInContext(`${voiceReuseModePicker}\n${reportActionRow}\n${batchRemainingWorkText}\n${batchResumeRequestBudget}\n${batchCompletedWorkText}\n${selectedBatchMode}\n${viewJsonReport}\n${renderBatch}\nrenderBatchProduction();`, context, { timeout: 1000 });
+vm.runInContext(`${voiceReuseModePicker}\n${reportActionRow}\n${batchRemainingWorkText}\n${batchResumeRequestBudget}\n${batchCompletedWorkText}\n${batchSafeCount}\n${batchProgressMessage}\n${batchJobStatusText}\n${selectedBatchMode}\n${viewJsonReport}\n${renderBatch}\nrenderBatchProduction();`, context, { timeout: 1000 });
 assert.ok(walk(app).some((element) =>
   element.textContent === failed.failure_summary
 ));
+const legacyElements = walk(app);
+assert.ok(legacyElements.some((element) =>
+  element.textContent === "Paid requests sent 0 / 0"
+));
+assert.ok(legacyElements.some((element) =>
+  element.textContent === "Story pieces ready 87 / 98 ready"
+));
+assert.equal(legacyElements.some((element) =>
+  /NaN|undefined/.test(element.textContent)
+), false);
 assert.equal(selectors[0].label, "Recent story job");
 selectors[0].open();
 assert.equal(openedChoices.title, "Recent story job");
@@ -2853,17 +2946,26 @@ assert.deepEqual(choices.map((choice) => choice.label), [
   "The Arklay Quarantine Line",
 ]);
 assert.deepEqual(choices.map((choice) => choice.meta), [
-  "billing_uncertain · 87 / 98",
-  "paused · 87 / 98",
+  "Stopped; provider result may be uncertain · 87 / 98",
+  "Safely paused · 87 / 98",
 ]);
 assert.equal(context.batchJob.job_id, review.job_id);
 const elements = walk(app);
 assert.ok(elements.some((element) =>
-  element.textContent === "Remaining work 11 remaining (1 speech · 10 music)"
+  element.textContent === "Paid requests sent 42 / 89"
 ));
 assert.ok(elements.some((element) =>
-  element.textContent === "Completed / cached 87 completed · 3 cached"
+  element.textContent === "Story pieces ready 120 / 208 ready · 61 newly recorded · 59 cached · 88 remaining"
 ));
+assert.ok(elements.some((element) =>
+  element.textContent.includes("Mixing scenes: 24 of 57 ready")
+));
+assert.equal(elements.some((element) =>
+  element.textContent.includes("mix:24/57")
+), false);
+assert.equal(elements.some((element) =>
+  /NaN|undefined/.test(element.textContent)
+), false);
 assert.ok(elements.some((element) => element.textContent === review.import_summary));
 assert.ok(elements.some((element) =>
   element.tagName === "button" && element.textContent === "View Report"
@@ -2965,6 +3067,18 @@ assert.equal(links.slice(previousLinkCount).some((link) =>
             json.dumps(_function_source("batchCompletedWorkText")),
         )
         source = source.replace(
+            "__BATCH_SAFE_COUNT__",
+            json.dumps(_function_source("batchSafeCount")),
+        )
+        source = source.replace(
+            "__BATCH_PROGRESS_MESSAGE__",
+            json.dumps(_function_source("batchProgressMessage")),
+        )
+        source = source.replace(
+            "__BATCH_JOB_STATUS_TEXT__",
+            json.dumps(_function_source("batchJobStatusText")),
+        )
+        source = source.replace(
             "__SELECTED_BATCH_MODE__",
             json.dumps(_function_source("selectedBatchMode")),
         )
@@ -3003,6 +3117,7 @@ class Element {
     this.style = {};
     this.dataset = {};
     this.open = false;
+    this.classList = { toggle() {} };
   }
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children = items; }

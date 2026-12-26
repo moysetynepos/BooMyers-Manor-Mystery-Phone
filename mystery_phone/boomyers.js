@@ -617,13 +617,21 @@
     app.replaceChildren(section);
   }
 
-  function setDialog({ icon = "sparkle", title, content, actions = [], danger = false }) {
+  function setDialog({
+    icon = "sparkle",
+    title,
+    content,
+    actions = [],
+    danger = false,
+    repairConfirmation = false,
+  }) {
     dialogIcon.replaceChildren(svgIcon(icon, 30));
     dialogTitle.textContent = title;
     dialogContent.replaceChildren();
     dialogActions.replaceChildren();
     if (content) dialogContent.append(content);
     dialog.dataset.destructive = danger ? "true" : "false";
+    dialog.classList.toggle("repair-confirmation-dialog", repairConfirmation);
     for (const action of actions) {
       const control = button(
         action.label,
@@ -649,7 +657,7 @@
 
   function confirmAction({
     icon = "info", title, message, confirm = "Confirm",
-    destructive = false, onConfirm,
+    destructive = false, repairConfirmation = false, onConfirm,
   }) {
     const copy = node("p", "body-copy", message);
     setDialog({
@@ -657,6 +665,7 @@
       title,
       content: copy,
       danger: destructive,
+      repairConfirmation,
       actions: [
         {
           label: "Cancel",
@@ -1358,6 +1367,79 @@
       : 0;
     const cached = Number.isInteger(job?.cached_items) ? job.cached_items : 0;
     return `${completed} completed · ${cached} cached`;
+  }
+
+  function batchSafeCount(value, fallback = 0) {
+    return Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+  }
+
+  function batchProgressMessage(job) {
+    const status = job?.status;
+    const stage = job?.stage;
+    const message = job?.progress_message || job?.status_text;
+    if (
+      typeof message === "string"
+      && message.trim()
+      && !/\bmix:\d+\/\d+\b/i.test(message)
+    ) return message.trim();
+    if (status === "queued" && stage === "queued") return "Waiting to start...";
+    if (["saved_recordings", "recording_verification"].includes(stage)) {
+      return "Step 1 of 3: Checking saved recordings";
+    }
+    if (["speech", "music", "provider_synthesis", "audio_resolution", "rate_limited"].includes(stage)) {
+      return job?.mode === "execute"
+        ? "Step 2 of 3: Recording new audio from Google"
+        : "Step 2 of 3: Preparing rehearsal audio";
+    }
+    const legacyMix = typeof stage === "string"
+      ? stage.match(/^mix:(\d+)\/(\d+)$/)
+      : null;
+    const mix = legacyMix || (
+      stage === "mixing" && job?.mix_progress
+        ? [
+          "",
+          batchSafeCount(job.mix_progress.scenes_ready),
+          batchSafeCount(job.mix_progress.scenes_total),
+        ]
+        : null
+    );
+    if (mix) {
+      return (
+        "Step 3 of 3: Mixing finished scenes & packaging · "
+        + `Mixing scenes: ${mix[1]} of ${mix[2]} ready`
+      );
+    }
+    if (["packaging", "package_import", "package_import_report", "complete"].includes(stage)) {
+      return (
+        "Step 3 of 3: Mixing finished scenes & packaging · "
+        + "Packaging finished story..."
+      );
+    }
+    if (["completed", "needs_review"].includes(status)) {
+      return "Step 3 of 3: Mixing finished scenes & packaging · Story package complete";
+    }
+    if (status === "cancelled") return "Production cancelled; saved work was preserved.";
+    if (["failed", "billing_uncertain"].includes(status)) {
+      return "Production stopped; review the reason below.";
+    }
+    if (status === "paused") return "Production is safely paused between items.";
+    return "Production progress is being checked.";
+  }
+
+  function batchJobStatusText(status) {
+    const labels = {
+      queued: "Waiting to start",
+      running: "In progress",
+      pause_requested: "Pausing safely",
+      paused: "Safely paused",
+      billing_uncertain: "Stopped; provider result may be uncertain",
+      failed: "Stopped with an error",
+      permanent_failure: "Stopped; owner review needed",
+      needs_review: "Needs review",
+      completed: "Completed",
+      cancelled: "Cancelled",
+    };
+    return labels[status] || "Status unavailable";
   }
 
   function chooseOne(title, choices, selectedValue, onChoose, icon = "caretDown") {
@@ -3814,7 +3896,16 @@
       ));
     }
     if (ambienceRepairNotice) {
-      panel.append(node("p", "success-message", ambienceRepairNotice));
+      const notice = node("p", "success-message ambience-repair-notice");
+      notice.append(document.createTextNode(ambienceRepairNotice));
+      if (ambienceRepairReport) {
+        notice.append(
+          document.createTextNode(" Offline report saved as "),
+          node("code", "ambience-repair-report-name", ambienceRepairReport),
+          document.createTextNode("."),
+        );
+      }
+      panel.append(notice);
     }
     if (ambienceRepairReport) {
       panel.append(button(
@@ -3845,11 +3936,12 @@
           ),
         );
         for (const cue of event.cues) {
-          eventCard.append(node(
+          const assetLine = node(
             "p",
-            "muted-copy",
+            "muted-copy ambience-repair-asset-id",
             `${cue.asset_id} revision ${cue.revision} · ${cue.gain_db} dB · starts at ${cue.start_seconds}s`,
-          ));
+          );
+          eventCard.append(assetLine);
         }
         details.append(eventCard);
       }
@@ -4043,6 +4135,7 @@
       message: `This will atomically replace only the selected event WAVs (${eventNames}) and update their installed manifest hashes. Every event must pass the telephone-quality gate or all changes will be rolled back. The History Ledger, other adventures, The Sound Archive, and media files are not changed. This is offline and costs £0.00.`,
       confirm: "Repair installed WAVs",
       destructive: true,
+      repairConfirmation: true,
       onConfirm: async () => {
         ambienceRepairBusy = true;
         ambienceRepairReport = "";
@@ -4064,12 +4157,12 @@
           );
           ambienceRepairPreview = null;
           ambienceRepairReport = result.report || "";
-          ambienceRepairNotice = (
-            `Repair completed for ${result.updated_events.join(", ")}. `
-            + (result.report
-              ? `Offline report saved as ${result.report}.`
-              : "The repair report could not be saved; check local storage diagnostics.")
-          );
+          ambienceRepairNotice = `Repair completed for ${result.updated_events.join(", ")}.`;
+          if (!result.report) {
+            ambienceRepairNotice += (
+              " The repair report could not be saved; check local storage diagnostics."
+            );
+          }
           try {
             await loadState();
           } catch (_error) {
@@ -4473,7 +4566,7 @@
         const jobChoices = batchRecentJobs.map((job) => ({
           value: job.job_id,
           label: job.adventure_title || job.adventure_id || job.package_id || "Saved story",
-          meta: `${job.status || "unknown"} · ${job.completed_items ?? 0} / ${job.total_items ?? 0}`,
+          meta: `${batchJobStatusText(job.status)} · ${batchSafeCount(job.completed_items)} / ${batchSafeCount(job.total_items)}`,
         }));
         const selectedChoice = jobChoices.find(
           (choice) => choice.value === batchJob.job_id,
@@ -4502,23 +4595,48 @@
           ),
         ));
       }
+      const paidRequestsSent = batchSafeCount(
+        batchJob.paid_requests_sent,
+        batchSafeCount(batchJob.requests_counted, batchSafeCount(batchJob.requests_started)),
+      );
+      const approvedBillableRequests = batchSafeCount(
+        batchJob.approved_billable_requests,
+        batchSafeCount(
+          batchJob.max_provider_requests,
+          batchSafeCount(batchJob.max_requests, batchSafeCount(batchJob.request_count)),
+        ),
+      );
+      const storyPiecesReady = batchSafeCount(
+        batchJob.story_pieces_ready,
+        batchSafeCount(batchJob.completed_items),
+      );
+      const storyPiecesTotal = batchSafeCount(
+        batchJob.story_pieces_total,
+        batchSafeCount(batchJob.total_items),
+      );
+      const hasPieceBreakdown = batchJob.story_piece_breakdown_available === true
+        && Number.isSafeInteger(batchJob.story_pieces_newly_recorded)
+        && Number.isSafeInteger(batchJob.story_pieces_cached)
+        && Number.isSafeInteger(batchJob.story_pieces_remaining);
+      const piecesReadyText = hasPieceBreakdown
+        ? (
+          `${storyPiecesReady} / ${storyPiecesTotal} ready · `
+          + `${batchSafeCount(batchJob.story_pieces_newly_recorded)} newly recorded · `
+          + `${batchSafeCount(batchJob.story_pieces_cached)} cached · `
+          + `${batchSafeCount(batchJob.story_pieces_remaining)} remaining`
+        )
+        : `${storyPiecesReady} / ${storyPiecesTotal} ready`;
       panel.append(
-        statusRow("Status", String(batchJob.status || "unknown")),
-        statusRow("Stage", String(batchJob.stage || "queued")),
+        statusRow("Status", batchJobStatusText(batchJob.status)),
+        statusRow("Progress", batchProgressMessage(batchJob)),
         statusRow(
-          "Completed / cached",
-          `${batchJob.completed_items || 0} / ${batchJob.total_items || 0}`,
+          "Paid requests sent",
+          `${paidRequestsSent} / ${approvedBillableRequests}`,
         ),
-        ...(batchRemainingWorkText(batchJob)
-          ? [
-            statusRow("Remaining work", batchRemainingWorkText(batchJob)),
-            statusRow("Completed / cached", batchCompletedWorkText(batchJob)),
-          ]
+        statusRow("Story pieces ready", piecesReadyText),
+        ...(typeof batchJob.story_piece_helper_note === "string"
+          ? [node("p", "muted-copy story-piece-helper", batchJob.story_piece_helper_note)]
           : []),
-        statusRow(
-          "Requests used",
-          String(batchJob.requests_counted ?? batchJob.requests_started ?? 0),
-        ),
         node(
           "p",
           "muted-copy",
@@ -4541,6 +4659,16 @@
         reason.setAttribute("role", "status");
         reason.setAttribute("aria-live", "polite");
         panel.append(reason);
+      }
+      if (batchJob.continue_available === true) {
+        panel.append(button(
+          "Continue Interrupted Production",
+          "button-primary button-wide",
+          verifyAndContinueBatchJob,
+          {
+            disabled: batchBusy || info.provider_execution_enabled !== true,
+          },
+        ));
       }
       if (
         batchJob.package_available
@@ -6551,6 +6679,174 @@
       batchBusy = false;
       renderProduction();
     }
+  }
+
+  async function verifyAndContinueBatchJob() {
+    if (batchBusy || !batchJob?.job_id) return;
+    const jobId = batchJob.job_id;
+    batchBusy = true;
+    batchError = "";
+    renderProduction();
+    try {
+      const verification = await api(
+        `api/batch-production/jobs/${jobId}/continue-verification`,
+      );
+      if (batchJob?.job_id === jobId) {
+        showContinueBatchDialog(verification);
+      }
+    } catch (error) {
+      batchError = formatErrorForDisplay(
+        error,
+        "The saved audio could not be verified for Continue.",
+      );
+    } finally {
+      batchBusy = false;
+      if (currentPage === "production") renderProduction();
+    }
+  }
+
+  function showContinueBatchDialog(verification) {
+    const verified = batchSafeCount(verification?.verified_clips);
+    const total = batchSafeCount(verification?.total_clips);
+    const remaining = batchSafeCount(verification?.remaining_requests);
+    const alreadySent = batchSafeCount(verification?.already_sent);
+    const minimum = batchSafeCount(
+      verification?.minimum_request_limit,
+      alreadySent + remaining,
+    );
+    const maximum = 10000;
+    const content = node("div", "continue-dialog-content");
+    content.append(
+      node(
+        "p",
+        "body-copy",
+        verification?.stop_reason_title || "Production was interrupted",
+      ),
+      node(
+        "p",
+        "muted-copy",
+        verification?.stop_reason_detail || "The saved audio will be verified again before continuing.",
+      ),
+      node(
+        "p",
+        "continue-verification-count",
+        `${verified} clips verified intact on disk · ${remaining} remaining requests needed to finish`,
+      ),
+      node(
+        "p",
+        "muted-copy",
+        `Cumulative request limit: ${alreadySent} already sent + ${remaining} remaining = at least ${minimum}.`,
+      ),
+      node(
+        "p",
+        "continue-billing-acknowledgement",
+        verification?.billing_acknowledgement
+          || "An interrupted request may already have been billed. Continuing requests only audio missing from the disk check.",
+      ),
+    );
+    const limit = node("input", "form-input");
+    limit.type = "number";
+    limit.min = String(minimum);
+    limit.max = String(maximum);
+    limit.step = "1";
+    limit.value = String(minimum);
+    limit.id = "continue-request-limit";
+    limit.setAttribute("aria-label", "Cumulative request limit");
+    const limitLabel = node("label", "field-label", "Cumulative request limit");
+    limitLabel.append(limit);
+    const approvalLabel = node("label", "checkbox-row");
+    const approval = node("input");
+    approval.type = "checkbox";
+    approval.id = "continue-spend-approval";
+    approvalLabel.append(
+      approval,
+      node(
+        "span",
+        "",
+        "I approve continuing this saved plan within the cumulative request limit above.",
+      ),
+    );
+    content.append(limitLabel, approvalLabel);
+    setDialog({
+      icon: "info",
+      title: "Continue interrupted production?",
+      content,
+      actions: [
+        {
+          label: "Cancel",
+          className: "button-quiet",
+          onClick: () => dialog.close(),
+        },
+        {
+          label: "Continue production",
+          className: "button-primary",
+          id: "confirm-batch-continue",
+          disabled: true,
+          onClick: async (event) => {
+            const continueControl = event?.currentTarget;
+            const requestLimit = Number(limit.value);
+            if (
+              approval.checked !== true
+              || !Number.isSafeInteger(requestLimit)
+              || requestLimit < minimum
+              || requestLimit > maximum
+            ) {
+              showDialogError(
+                `Approve the request limit and set a whole number from ${minimum} to ${maximum}.`,
+              );
+              return;
+            }
+            if (continueControl) {
+              continueControl.disabled = true;
+              continueControl.setAttribute("aria-busy", "true");
+            }
+            batchBusy = true;
+            try {
+              const job = await api(
+                `api/batch-production/jobs/${verification.job_id}/continue`,
+                {
+                  method: "POST",
+                  body: JSON.stringify({
+                    verification_token: verification.verification_token,
+                    confirm_continue: true,
+                    confirm_spend: true,
+                    approved_plan_hash: verification.plan_hash,
+                    hard_request_limit: requestLimit,
+                  }),
+                },
+              );
+              rememberBatchJob(job);
+              scheduleBatchProgress();
+              dialog.close();
+              renderProduction();
+            } catch (error) {
+              showDialogError(formatErrorForDisplay(
+                error,
+                "The verified job could not be continued.",
+              ));
+              if (continueControl) {
+                continueControl.disabled = false;
+                continueControl.removeAttribute("aria-busy");
+              }
+            } finally {
+              batchBusy = false;
+            }
+          },
+        },
+      ],
+    });
+    const continueButton = document.getElementById("confirm-batch-continue");
+    const updateContinueButton = () => {
+      const requestLimit = Number(limit.value);
+      continueButton.disabled = (
+        approval.checked !== true
+        || !Number.isSafeInteger(requestLimit)
+        || requestLimit < minimum
+        || requestLimit > maximum
+      );
+    };
+    limit.addEventListener("input", updateContinueButton);
+    approval.addEventListener("change", updateContinueButton);
   }
 
   async function batchAction(action) {
