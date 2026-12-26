@@ -2509,9 +2509,21 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     code="ambience_repair_report_unavailable",
                 )
             report_root = Path(producer.ambience_repair_reports_root)
-            report_path = report_root / repair_report_match.group(1)
+            report_filename = repair_report_match.group(1)
             try:
                 resolved_root = report_root.resolve(strict=True)
+                report_path = next(
+                    (
+                        candidate
+                        for candidate in resolved_root.glob(
+                            "[0-9a-f]" * 32 + ".txt"
+                        )
+                        if candidate.name == report_filename
+                    ),
+                    None,
+                )
+                if report_path is None:
+                    raise FileNotFoundError
                 resolved_report = report_path.resolve(strict=True)
                 resolved_report.relative_to(resolved_root)
                 if not resolved_report.is_file():
