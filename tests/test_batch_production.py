@@ -353,9 +353,35 @@ class BatchProducerTests(unittest.TestCase):
                 "status": "running",
                 "stage": "provider_synthesis",
                 "mode": "execute",
+                "provider_synthesis_pending": True,
+                "completed_items": 120,
+                "total_items": 208,
+                "mix_progress": {
+                    "scenes_ready": 24,
+                    "scenes_total": 57,
+                },
             }),
-            "Step 2 of 3: Recording new audio from Google",
+            "Step 2 of 3: Recording new audio from Google · 24 of 57 scenes ready",
         )
+        self.assertEqual(
+            progress({
+                "status": "running",
+                "stage": "provider_synthesis",
+                "mode": "mock",
+                "provider_synthesis_pending": True,
+                "mix_progress": {"scenes_ready": 2, "scenes_total": 5},
+            }),
+            "Step 2 of 3: Preparing rehearsal audio · 2 of 5 scenes ready",
+        )
+        for stage in ("saved_recordings", "recording_verification", "resuming"):
+            self.assertEqual(
+                progress({
+                    "status": "running",
+                    "stage": stage,
+                    "provider_synthesis_pending": True,
+                }),
+                "Step 1 of 3: Checking saved recordings",
+            )
         mixed = progress({
             "status": "running",
             "stage": "mixing",
@@ -437,6 +463,81 @@ class BatchProducerTests(unittest.TestCase):
             pre_send["stop_reason_code"],
             "provider_connection_failed",
         )
+
+    def test_synthesis_next_action_matches_paid_rehearsal_and_mixing_stages(self):
+        plan = self.producer.create_plan(self.adventure)
+        provider = GeminiAudioProvider()
+        self.producer.options["batch_audio_execution_enabled"] = True
+        self.producer.execute_provider_factory = lambda: provider
+        observed = []
+
+        def stop_before_render(job, descriptor, _provider):
+            observed.append((
+                job["mode"],
+                job["provider_synthesis_pending"],
+                job["next_action"],
+            ))
+            job["status"] = "paused"
+            job["stage"] = "paused"
+            self.producer._write_report(job, descriptor)
+            return {}
+
+        real_verification = self.producer._scratch_continue_verification
+
+        def no_remaining_requests(job, descriptor):
+            verification = real_verification(job, descriptor)
+            verification["remaining_requests"] = 0
+            return verification
+
+        with (
+            patch.object(
+                self.producer,
+                "_render_all",
+                side_effect=stop_before_render,
+            ),
+            patch.object(self.producer, "tts_request_interval_seconds", 0),
+        ):
+            rehearsal = self.producer.start_job(plan["plan_hash"], mode="mock")
+            self._wait(rehearsal["job_id"])
+            paid = self.producer.start_job(
+                plan["plan_hash"],
+                mode="execute",
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=plan["request_count"],
+            )
+            self._wait(paid["job_id"])
+            with patch.object(
+                self.producer,
+                "_scratch_continue_verification",
+                side_effect=no_remaining_requests,
+            ):
+                mixing = self.producer.start_job(
+                    plan["plan_hash"],
+                    mode="execute",
+                    confirm_spend=True,
+                    approved_plan_hash=plan["plan_hash"],
+                    hard_request_limit=plan["request_count"],
+                )
+                self._wait(mixing["job_id"])
+
+        self.assertEqual(observed, [
+            (
+                "mock",
+                True,
+                "Preparing rehearsal audio...",
+            ),
+            (
+                "execute",
+                True,
+                "Recording new audio from Google...",
+            ),
+            (
+                "execute",
+                False,
+                "Mixing finished scenes and running telephone quality checks...",
+            ),
+        ])
 
     def test_generated_audio_cache_rejects_truncated_and_silent_files_atomically(self):
         valid = _test_wav()
@@ -1257,6 +1358,109 @@ class BatchProducerTests(unittest.TestCase):
             completed["progress_message"],
             "Step 3 of 3: Mixing finished scenes & packaging · Story package complete",
         )
+
+    def test_pre_send_failure_continues_at_the_exact_request_limit(self):
+        adventure, production = self._two_speaker_source_and_turns([
+            {"speaker": "mara_vale", "text": "The lamps are lit."},
+            {
+                "speaker": "second_detective",
+                "text": "Then the room is occupied.",
+            },
+        ])
+        plan = self.producer.create_plan(adventure, production)
+        provider = GeminiAudioProvider()
+        failed_once = False
+
+        def pre_send_failure():
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                raise ProviderAudioError(
+                    "provider_connection_failed",
+                    "The provider connection could not be established; no request was sent.",
+                )
+
+        def synthesize(*_args, **_kwargs):
+            pre_send_failure()
+            return _test_speech_pcm()
+
+        def synthesize_group(*_args, **_kwargs):
+            pre_send_failure()
+            return _test_speech_pcm()
+
+        def generate_music(*_args, **_kwargs):
+            pre_send_failure()
+            return _test_wav()
+
+        self.producer.options["batch_audio_execution_enabled"] = True
+        self.producer.execute_provider_factory = lambda: provider
+        with (
+            patch.object(provider, "synthesize_speech", side_effect=synthesize),
+            patch.object(
+                provider,
+                "synthesize_multi_speaker_speech",
+                side_effect=synthesize_group,
+            ),
+            patch.object(provider, "generate_music", side_effect=generate_music),
+            patch.object(self.producer, "tts_request_interval_seconds", 0),
+        ):
+            queued = self.producer.start_job(
+                plan["plan_hash"],
+                mode="execute",
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=plan["request_count"],
+            )
+            stopped = self._wait(queued["job_id"])
+            self.assertEqual(stopped["status"], "failed", stopped)
+            self.assertEqual(stopped["stop_reason_code"], "provider_connection_failed")
+            self.assertEqual(stopped["requests_started"], 1)
+            self.assertEqual(stopped["requests_counted"], 0)
+            self.assertEqual(
+                self.producer._load_job(queued["job_id"])["pre_send_failures"],
+                1,
+            )
+
+            verification = self.producer.verify_continue_job(queued["job_id"])
+            self.assertEqual(
+                verification["minimum_request_limit"],
+                plan["request_count"],
+            )
+            continued = self.producer.continue_job(
+                queued["job_id"],
+                verification_token=verification["verification_token"],
+                confirm_continue=True,
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=verification["minimum_request_limit"],
+            )
+            completed = self._wait(continued["job_id"])
+
+        self.assertIn(
+            completed["status"],
+            {"completed", "needs_review"},
+            (
+                f"Failures: {completed.get('failures')!r}\n"
+                f"Report: {(self.producer.get_report(queued['job_id']) or b'').decode('utf-8')}"
+            ),
+        )
+        self.assertEqual(completed["requests_counted"], verification["minimum_request_limit"])
+        self.assertEqual(
+            completed["requests_started"],
+            verification["remaining_requests"] + 1,
+        )
+        self.assertEqual(
+            self.producer._load_job(queued["job_id"])["pre_send_failures"],
+            1,
+        )
+        self.assertTrue(completed["package_available"])
+        package = self.producer.get_package(queued["job_id"])
+        with zipfile.ZipFile(io.BytesIO(package)) as archive:
+            self.assertIn("adventure.json", archive.namelist())
+            self.assertIsInstance(
+                json.loads(archive.read("adventure.json")),
+                dict,
+            )
 
     def test_continue_regenerates_deleted_shared_group_cache_once(self):
         turns = [
@@ -4955,6 +5159,138 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(cue["gain_db"], -20)
         self.assertEqual(cue["status"], "mixed")
 
+    def test_work_summary_detects_new_speech_cache_for_stage_and_replay(self):
+        model = "gemini-3.8-flash-tts"
+        single_turn = {
+            "text": "The lamps are lit.",
+            "voice_id": "Kore",
+            "speaker_id": "first",
+        }
+        single_cache_key = self.producer._speech_cache_key(
+            single_turn,
+            model,
+        )
+        single_descriptor = {
+            "adventure": {"metadata": {"theme_id": "cache-summary-test"}},
+            "script": {
+                "stage:1": [single_turn],
+                "replay:1": [dict(single_turn)],
+            },
+            "tts_models": {
+                f"stage:1\0{0}": model,
+                f"replay:1\0{0}": model,
+            },
+            "speech_cache": {},
+            "reusable": {},
+            "reusable_revisions": {},
+            "multi_speaker_groups": {},
+            "music": [],
+        }
+        group_turns = [
+            {
+                "text": "The lamps are lit.",
+                "voice_id": "Kore",
+                "speaker_id": "first",
+            },
+            {
+                "text": "Then the room is occupied.",
+                "voice_id": "Puck",
+                "speaker_id": "second",
+            },
+        ]
+        group_cache_key = "a" * 64
+        group = {
+            "turn_indices": [0, 1],
+            "cache_key_sha256": group_cache_key,
+            "model": model,
+            "speaker_voices": {"first": "Kore", "second": "Puck"},
+        }
+        group_descriptor = {
+            "adventure": {"metadata": {"theme_id": "cache-summary-test"}},
+            "script": {
+                "stage:1": group_turns,
+                "replay:1": copy.deepcopy(group_turns),
+            },
+            "tts_models": {},
+            "speech_cache": {},
+            "reusable": {},
+            "reusable_revisions": {},
+            "multi_speaker_groups": {
+                "stage:1": [group],
+                "replay:1": [dict(group)],
+            },
+            "music": [],
+        }
+
+        def read_cached_speech(key, **_kwargs):
+            return {"master_sha256": "b" * 64} if key in {
+                single_cache_key,
+                group_cache_key,
+            } else None
+
+        with patch.object(
+            self.producer,
+            "_read_speech_cache",
+            side_effect=read_cached_speech,
+        ):
+            single_summary = self.producer._job_work_summary(
+                {
+                    "plan_hash": "c" * 64,
+                    "mode": "execute",
+                    "completed_item_keys": [],
+                },
+                single_descriptor,
+            )
+            group_summary = self.producer._job_work_summary(
+                {
+                    "plan_hash": "d" * 64,
+                    "mode": "execute",
+                    "completed_item_keys": [],
+                },
+                group_descriptor,
+            )
+
+        self.assertEqual(single_summary["remaining_items"], 0)
+        self.assertEqual(single_summary["cached_items"], 2)
+        self.assertEqual(group_summary["remaining_items"], 0)
+        self.assertEqual(group_summary["cached_items"], 4)
+
+        group_without_direct_key = {
+            **group,
+            "speech_cache": {"key_sha256": group_cache_key},
+        }
+        group_without_direct_key.pop("cache_key_sha256")
+        fallback_descriptor = {
+            **group_descriptor,
+            "script": {"stage:1": group_turns},
+            "multi_speaker_groups": {"stage:1": [group_without_direct_key]},
+        }
+        with patch.object(
+            self.producer,
+            "_read_speech_cache",
+            side_effect=lambda key, **_kwargs: (
+                {"master": _test_wav()} if key == group_cache_key else None
+            ),
+        ) as read_speech_cache:
+            verification = self.producer._scratch_continue_verification(
+                {
+                    "job_id": "e" * 32,
+                    "plan_hash": "f" * 64,
+                    "mode": "execute",
+                    "status": "billing_uncertain",
+                    "requests_counted": 0,
+                    "hard_request_limit": 1,
+                    "items": {},
+                },
+                fallback_descriptor,
+            )
+        self.assertEqual(verification["verified_clips"], 2)
+        self.assertEqual(verification["remaining_requests"], 0)
+        self.assertTrue(any(
+            call.args[0] == group_cache_key
+            for call in read_speech_cache.call_args_list
+        ))
+
     def test_identical_replay_batches_are_planned_and_synthesized_once(self):
         turns = [
             {"speaker": "mara_vale", "text": "The north gate is open."},
@@ -5091,7 +5427,20 @@ class BatchProducerTests(unittest.TestCase):
             calls.append(text)
             return _test_speech_pcm()
 
+        render_products = {}
+        real_render_all = self.producer._render_all
+
+        def capture_render_products(*args, **kwargs):
+            products = real_render_all(*args, **kwargs)
+            render_products.update(products)
+            return products
+
         with (
+            patch.object(
+                self.producer,
+                "_render_all",
+                side_effect=capture_render_products,
+            ),
             patch.object(provider, "synthesize_speech", side_effect=synthesize),
             patch.object(provider, "generate_music", return_value=_test_wav()),
             patch.object(self.producer, "tts_request_interval_seconds", 0),
@@ -5108,6 +5457,13 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(completed["status"], "completed")
         self.assertEqual(calls.count(repeated_text), 1)
         self.assertEqual(len(calls), plan["request_count"])
+        self.assertEqual(
+            render_products["turn_assets"]["replay:1:0"],
+            {
+                "reuse": True,
+                "speech_cache_key_sha256": cache_key,
+            },
+        )
 
     def test_identical_radio_stage_and_replay_turns_apply_effect_once(self):
         repeated_text = "The lantern is still burning beside the old bridge."
@@ -7723,6 +8079,63 @@ class BatchProducerTests(unittest.TestCase):
             )
         self.assertTrue(raised.exception.billing_uncertain)
         self.assertEqual(opener.calls, 1)
+
+    def test_invalid_provider_audio_is_not_reported_as_a_timeout(self):
+        provider = GeminiAudioProvider(
+            provider_engine=SimpleNamespace(get_api_key=lambda: "test-key"),
+        )
+        turns = [
+            {"speaker_id": "first", "text": "The door is open."},
+            {"speaker_id": "second", "text": "Then we should leave."},
+        ]
+        voices = {"first": "Kore", "second": "Puck"}
+        for pcm in (b"", b"\x00"):
+            with self.subTest(pcm_length=len(pcm)):
+                with (
+                    patch.object(provider, "_post_json", return_value={}),
+                    patch(
+                        "mystery_phone.provider_audio.engine._tts_pcm_from_response",
+                        return_value=pcm,
+                    ),
+                ):
+                    for synthesize, args in (
+                        (
+                            provider.synthesize_speech,
+                            ("A safe test phrase.", "Kore"),
+                        ),
+                        (
+                            provider.synthesize_multi_speaker_speech,
+                            (turns, voices, "gemini-3.8-flash-tts"),
+                        ),
+                    ):
+                        with self.subTest(synthesizer=synthesize.__name__):
+                            with self.assertRaises(
+                                BillingUncertainTimeoutError
+                            ) as raised:
+                                synthesize(*args)
+                            self.assertEqual(raised.exception.code, "invalid_audio")
+                            self.assertNotIn(
+                                "Timed out after",
+                                str(raised.exception),
+                            )
+
+        with (
+            patch.object(
+                provider,
+                "_open",
+                return_value=json.dumps({
+                    "output_audio": {"data": ""},
+                }).encode("utf-8"),
+            ),
+            self.assertRaises(BillingUncertainTimeoutError) as raised,
+        ):
+            provider.generate_music(
+                "A safe test music prompt.",
+                next(iter(LYRIA_MODELS)),
+                3,
+            )
+        self.assertEqual(raised.exception.code, "invalid_audio")
+        self.assertNotIn("Timed out after", str(raised.exception))
 
     def test_audio_provider_client_enforces_hard_ceiling_before_dispatch(self):
         class CountingProvider:

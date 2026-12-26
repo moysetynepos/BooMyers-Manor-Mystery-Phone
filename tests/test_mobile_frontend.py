@@ -762,13 +762,6 @@ const context = {
   batchBusy: false,
   node: (tag, className = "", text = "") => new Element(tag, className, text),
   svgIcon: () => new Element("svg"),
-  button: (label, className, action, options = {}) => {
-    const element = new Element("button", className, label);
-    element.action = action;
-    element.id = options.id || "";
-    element.disabled = Boolean(options.disabled);
-    return element;
-  },
   document: {
     getElementById: (id) => walk(dialog).find((element) => element.id === id) || null,
   },
@@ -781,6 +774,7 @@ const context = {
 vm.createContext(context);
 vm.runInContext([
   __BATCH_SAFE_COUNT__,
+  __BUTTON__,
   __SET_DIALOG__,
   __SHOW_DIALOG_ERROR__,
   __SHOW_CONTINUE__,
@@ -811,7 +805,7 @@ limit.value = "0";
 limit.listeners.input();
 assert.equal(continueButton.disabled, false);
 (async () => {
-  await continueButton.action({ currentTarget: continueButton });
+  await continueButton.listeners.click({ currentTarget: continueButton });
   assert.match(
     walk(dialog).map((element) => element.textContent).join(" "),
     /409 continue_verification_stale/,
@@ -826,7 +820,7 @@ assert.equal(continueButton.disabled, false);
     assert.equal(payload.confirm_spend, true);
     return { job_id: verification.job_id, status: "queued" };
   };
-  await continueButton.action({ currentTarget: continueButton });
+  await continueButton.listeners.click({ currentTarget: continueButton });
   assert.equal(savedJob.status, "queued");
   assert.equal(renderSawBusy, false);
   assert.equal(dialog.open, false);
@@ -837,6 +831,7 @@ assert.equal(continueButton.disabled, false);
 """
         for marker, function in (
             ("__BATCH_SAFE_COUNT__", _function_source("batchSafeCount")),
+            ("__BUTTON__", _function_source("button")),
             ("__SET_DIALOG__", _function_source("setDialog")),
             ("__SHOW_DIALOG_ERROR__", _function_source("showDialogError")),
             ("__SHOW_CONTINUE__", _function_source("showContinueBatchDialog")),
@@ -2989,6 +2984,7 @@ const failed = {
   job_id: "11111111111111111111111111111111",
   status: "billing_uncertain",
   continue_available: true,
+  stop_reason_title: "Google could not connect before recording",
   adventure_id: "re_arklay_quarantine_line",
   failure_summary: "The provider request timed out before its result could be confirmed. It may have been billed. Do not repeat it; check provider billing before starting a new plan.",
   completed_items: 87,
@@ -3003,6 +2999,7 @@ const review = {
   job_id: "22222222222222222222222222222222",
   status: "paused",
   continue_available: true,
+  stop_reason_title: "Google paused production after a rate limit",
   adventure_title: "The Arklay Quarantine Line",
   completed_items: 87,
   total_items: 98,
@@ -3039,6 +3036,8 @@ const app = new Element("main");
 const selectors = [];
 const links = [];
 let openedChoices = null;
+let startCalls = 0;
+let resumeCalls = 0;
 const context = {
   app,
   state: { production_office: { provider_execution_enabled: true } },
@@ -3091,7 +3090,8 @@ const context = {
     links.push(link);
     return link;
   },
-  resumeBatchJob: () => {},
+  resumeBatchJob: () => { resumeCalls += 1; },
+  startBatchJob: () => { startCalls += 1; },
   createBatchPlan: () => {},
   clearTimeout: () => {},
 };
@@ -3108,17 +3108,36 @@ const batchCompletedWorkText = __BATCH_COMPLETED_WORK_TEXT__;
 const batchSafeCount = __BATCH_SAFE_COUNT__;
 const batchProgressMessage = __BATCH_PROGRESS_MESSAGE__;
 const batchJobStatusText = __BATCH_JOB_STATUS_TEXT__;
+const batchJobDisplayStatus = __BATCH_JOB_DISPLAY_STATUS__;
 const selectedBatchMode = __SELECTED_BATCH_MODE__;
 const renderBatch = __RENDER_BATCH__;
 const viewJsonReport = __VIEW_JSON_REPORT__;
-vm.runInContext(`${voiceReuseModePicker}\n${reportActionRow}\n${batchRemainingWorkText}\n${batchResumeRequestBudget}\n${batchCompletedWorkText}\n${batchSafeCount}\n${batchProgressMessage}\n${batchJobStatusText}\n${selectedBatchMode}\n${viewJsonReport}\n${renderBatch}\nrenderBatchProduction();`, context, { timeout: 1000 });
+vm.runInContext(`${voiceReuseModePicker}\n${reportActionRow}\n${batchRemainingWorkText}\n${batchResumeRequestBudget}\n${batchCompletedWorkText}\n${batchSafeCount}\n${batchProgressMessage}\n${batchJobStatusText}\n${batchJobDisplayStatus}\n${selectedBatchMode}\n${viewJsonReport}\n${renderBatch}\nrenderBatchProduction();`, context, { timeout: 1000 });
+assert.equal(
+  context.batchProgressMessage({ status: "running", stage: "resuming" }),
+  "Step 1 of 3: Checking saved recordings",
+);
+assert.equal(
+  context.batchJobDisplayStatus({
+    status: "billing_uncertain",
+    stop_reason_title: "Google could not connect before recording",
+  }),
+  "Google could not connect before recording",
+);
+assert.equal(
+  context.batchJobDisplayStatus({
+    status: "completed",
+    stop_reason_title: "Stale stop reason",
+  }),
+  "Completed",
+);
 assert.ok(walk(app).some((element) =>
   element.textContent === failed.failure_summary
 ));
 const legacyElements = walk(app);
 assert.equal(legacyElements.some((element) =>
   element.textContent === "Start Story Production"
-), false);
+), true);
 assert.equal(legacyElements.some((element) =>
   element.textContent === "Resume Story Production"
 ), false);
@@ -3140,11 +3159,14 @@ assert.deepEqual(choices.map((choice) => choice.label), [
   "The Arklay Quarantine Line",
 ]);
 assert.deepEqual(choices.map((choice) => choice.meta), [
-  "Stopped; provider result may be uncertain · 87 / 98",
-  "Safely paused · 120 / 208",
+  "Google could not connect before recording · 87 / 98",
+  "Google paused production after a rate limit · 120 / 208",
 ]);
 assert.equal(context.batchJob.job_id, review.job_id);
 const elements = walk(app);
+assert.ok(elements.some((element) =>
+  element.textContent === "Status Google paused production after a rate limit"
+));
 assert.ok(elements.some((element) =>
   element.textContent === "Paid requests sent 42 / 89"
 ));
@@ -3157,6 +3179,15 @@ assert.ok(elements.some((element) =>
 assert.ok(elements.some((element) =>
   element.textContent === "Continue Interrupted Production"
 ));
+assert.ok(elements.some((element) =>
+  element.textContent === "Start Story Production"
+));
+elements.find((element) =>
+  element.tagName === "button"
+  && element.textContent === "Start Story Production"
+).action();
+assert.equal(startCalls, 1);
+assert.equal(resumeCalls, 0);
 assert.equal(elements.some((element) =>
   element.textContent === "Resume Story Production"
 ), false);
@@ -3185,6 +3216,18 @@ assert.ok(links.some((link) =>
   link.textContent === "Download Prepared Package"
   && link.href === review.package_endpoint
 ));
+context.batchPlan = null;
+context.renderProduction();
+let continuableElements = walk(app);
+assert.ok(continuableElements.some((element) =>
+  element.textContent === "Continue Interrupted Production"
+));
+assert.equal(continuableElements.some((element) =>
+  element.textContent === "Start Story Production"
+), false);
+assert.equal(continuableElements.some((element) =>
+  element.textContent === "Resume Story Production"
+), false);
 context.batchJob = { ...review, continue_available: false };
 context.renderProduction();
 let visible = walk(app);
@@ -3279,6 +3322,10 @@ assert.equal(links.slice(previousLinkCount).some((link) =>
         source = source.replace(
             "__BATCH_JOB_STATUS_TEXT__",
             json.dumps(_function_source("batchJobStatusText")),
+        )
+        source = source.replace(
+            "__BATCH_JOB_DISPLAY_STATUS__",
+            json.dumps(_function_source("batchJobDisplayStatus")),
         )
         source = source.replace(
             "__SELECTED_BATCH_MODE__",

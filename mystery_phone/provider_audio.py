@@ -483,11 +483,6 @@ class ElevenLabsSfxProvider:
                 error,
                 timeout_seconds=self.timeout_seconds,
             ) from None
-        except http.client.IncompleteRead as error:
-            raise _network_failure(
-                error,
-                timeout_seconds=self.timeout_seconds,
-            ) from None
         if len(content) > MAX_RESPONSE_BYTES:
             raise BillingUncertainTimeoutError(
                 "The ElevenLabs audio response exceeded the safe size limit; do not retry.",
@@ -614,6 +609,7 @@ class GeminiAudioProvider:
         if not pcm or len(pcm) % 2:
             raise BillingUncertainTimeoutError(
                 "The provider response contained incomplete speech audio.",
+                code="invalid_audio",
             )
         return pcm
 
@@ -711,6 +707,7 @@ class GeminiAudioProvider:
         if not pcm or len(pcm) % 2:
             raise BillingUncertainTimeoutError(
                 "The provider response contained incomplete multi-speaker audio.",
+                code="invalid_audio",
             )
         return pcm
 
@@ -769,6 +766,7 @@ class GeminiAudioProvider:
         if not audio:
             raise BillingUncertainTimeoutError(
                 "The provider response contained no usable music audio.",
+                code="invalid_audio",
                 timeout_seconds=self.timeout_seconds,
             )
         return audio
@@ -879,11 +877,6 @@ class GeminiAudioProvider:
                 timeout_seconds=self.timeout_seconds,
             ) from None
         except (http.client.HTTPException, OSError, urllib.error.URLError) as error:
-            raise _network_failure(
-                error,
-                timeout_seconds=self.timeout_seconds,
-            ) from None
-        except http.client.IncompleteRead as error:
             raise _network_failure(
                 error,
                 timeout_seconds=self.timeout_seconds,

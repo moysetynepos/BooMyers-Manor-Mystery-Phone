@@ -1796,21 +1796,25 @@ def _job_progress_message(job):
     )
     if not active:
         return "Production progress is being checked."
+    if stage in {"saved_recordings", "recording_verification", "resuming"}:
+        return "Step 1 of 3: Checking saved recordings"
     if job.get("provider_synthesis_pending") is True:
-        total = _nonnegative_count(job.get("total_items"))
-        completed = min(
-            total,
-            _nonnegative_count(job.get("completed_items")),
+        mix_progress = job.get("mix_progress")
+        if not isinstance(mix_progress, dict):
+            mix_progress = {}
+        scenes_ready = _nonnegative_count(mix_progress.get("scenes_ready"))
+        scenes_total = _nonnegative_count(mix_progress.get("scenes_total"))
+        suffix = (
+            f" · {scenes_ready} of {scenes_total} scenes ready"
+            if scenes_total > 0
+            else ""
         )
-        suffix = f" · {completed} of {total} scenes ready" if total else ""
         label = (
             "Recording new audio from Google"
             if mode in {"execute", None}
             else "Preparing rehearsal audio"
         )
         return f"Step 2 of 3: {label}{suffix}"
-    if stage in {"saved_recordings", "recording_verification", "resuming"}:
-        return "Step 1 of 3: Checking saved recordings"
     if stage in {
         "speech",
         "music",
@@ -8151,6 +8155,12 @@ class BatchProducer:
                                 include_audio=False,
                             )
                         locally_available = cached_group is not None
+                    cache_key = group.get("cache_key_sha256")
+                    if not locally_available and isinstance(cache_key, str):
+                        locally_available = self._read_speech_cache(
+                            cache_key,
+                            include_audio=False,
+                        ) is not None
                     provider_turns = [
                         {
                             "speaker_id": turn["speaker_id"],
@@ -8187,6 +8197,7 @@ class BatchProducer:
                 turn_key = f"{event_id}\0{turn_index}"
                 locally_available = False
                 reusable_id = reusable.get(turn_key)
+                model = tts_models.get(turn_key)
                 if reusable_id and isinstance(theme_id, str):
                     locally_available = _safe_asset_audio(
                         self.library,
@@ -8221,7 +8232,15 @@ class BatchProducer:
                             cached_speech.get("key_sha256"),
                             include_audio=False,
                         ) is not None
-                model = tts_models.get(turn_key)
+                if (
+                    not locally_available
+                    and isinstance(model, str)
+                    and model in TTS_MODELS
+                ):
+                    locally_available = self._read_speech_cache(
+                        self._speech_cache_key(turn, model),
+                        include_audio=False,
+                    ) is not None
                 if (
                     not locally_available
                     and isinstance(model, str)
@@ -8439,6 +8458,11 @@ class BatchProducer:
                     cache_key = group.get("cache_key_sha256")
                     audio = verified_group_audio.get(cache_key)
                     cache_ref = group.get("speech_cache")
+                    if (
+                        not isinstance(cache_key, str)
+                        and isinstance(cache_ref, dict)
+                    ):
+                        cache_key = cache_ref.get("key_sha256")
                     provider_turns = [
                         {
                             "speaker_id": turn["speaker_id"],
@@ -9019,6 +9043,7 @@ class BatchProducer:
                     )
                 job["rate_limited_models"] = {}
                 job.pop("tts_model_status", None)
+                job["provider_synthesis_pending"] = False
                 job["hard_request_limit"] = hard_request_limit
                 job["approved_plan_hash"] = job["plan_hash"]
                 job["status"] = "queued"
@@ -10174,6 +10199,7 @@ class BatchProducer:
                 job.pop(key, None)
             if job.get("mode") == "execute":
                 job["hard_request_limit"] = hard_request_limit
+            job["provider_synthesis_pending"] = False
             job["status"] = "queued"
             job["stage"] = "resuming"
             job["next_action"] = "Checking saved recordings on disk..."
@@ -11481,6 +11507,7 @@ class BatchProducer:
         try:
             job["status"] = "running"
             job["stage"] = "saved_recordings"
+            job["provider_synthesis_pending"] = False
             job["next_action"] = "Checking saved recordings on disk..."
             self._save_job(job)
             _validate_sound_archive_references(
@@ -11534,6 +11561,9 @@ class BatchProducer:
             )
             job["next_action"] = (
                 "Recording new audio from Google..."
+                if job["provider_synthesis_pending"]
+                and job["mode"] == "execute"
+                else "Preparing rehearsal audio..."
                 if job["provider_synthesis_pending"]
                 else "Mixing finished scenes and running telephone quality checks..."
             )
@@ -12521,7 +12551,6 @@ class BatchProducer:
                     )
                 if not reusable_id:
                     audio = None
-                if not reusable_id:
                     speech_cache = descriptor.get("speech_cache", {}).get(turn_key)
                     if speech_cache:
                         cache_key = speech_cache.get("key_sha256")
@@ -12544,10 +12573,13 @@ class BatchProducer:
                                 cached_speech = self._read_speech_cache(cache_key)
                             if cached_speech is not None:
                                 audio = cached_speech["master"]
-                                products["turn_assets"][f"{event_id}:{turn_index}"] = {
-                                    "reuse": True,
-                                    "speech_cache_key_sha256": speech_cache["key_sha256"],
-                                }
+                        if audio is not None:
+                            products["turn_assets"][
+                                f"{event_id}:{turn_index}"
+                            ] = {
+                                "reuse": True,
+                                "speech_cache_key_sha256": cache_key,
+                            }
                     if audio is None:
                         model = descriptor.get("tts_models", {}).get(turn_key)
                         if model not in TTS_MODELS:
@@ -12620,7 +12652,12 @@ class BatchProducer:
                 self._job_work_summary(job, descriptor)["remaining_items"] > 0
             )
             job["next_action"] = (
-                "Mixing finished scenes and running telephone quality checks..."
+                "Recording new audio from Google..."
+                if job["provider_synthesis_pending"]
+                and job.get("mode") == "execute"
+                else "Preparing rehearsal audio..."
+                if job["provider_synthesis_pending"]
+                else "Mixing finished scenes and running telephone quality checks..."
             )
             job["mix_progress"] = {
                 "scenes_ready": scenes_ready,
@@ -12741,7 +12778,12 @@ class BatchProducer:
                 self._job_work_summary(job, descriptor)["remaining_items"] > 0
             )
             job["next_action"] = (
-                "Mixing finished scenes and running telephone quality checks..."
+                "Recording new audio from Google..."
+                if job["provider_synthesis_pending"]
+                and job.get("mode") == "execute"
+                else "Preparing rehearsal audio..."
+                if job["provider_synthesis_pending"]
+                else "Mixing finished scenes and running telephone quality checks..."
             )
             job["mix_progress"] = {
                 "scenes_ready": scenes_ready,
@@ -13238,7 +13280,11 @@ class BatchProducer:
         }
         job["stage"] = "provider_synthesis"
         job["provider_synthesis_pending"] = True
-        job["next_action"] = "Recording new audio from Google..."
+        job["next_action"] = (
+            "Recording new audio from Google..."
+            if job.get("mode") == "execute"
+            else "Preparing rehearsal audio..."
+        )
         if job["mode"] == "execute":
             if job.get("approved_plan_hash") != job.get("plan_hash"):
                 job["in_flight"] = None

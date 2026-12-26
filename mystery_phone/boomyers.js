@@ -1401,7 +1401,7 @@
       && message.trim()
       && !/\bmix:\d+\/\d+\b/i.test(message)
     ) return message.trim();
-    if (["saved_recordings", "recording_verification"].includes(stage)) {
+    if (["saved_recordings", "recording_verification", "resuming"].includes(stage)) {
       return "Step 1 of 3: Checking saved recordings";
     }
     if (["speech", "music", "provider_synthesis", "audio_resolution", "rate_limited"].includes(stage)) {
@@ -1450,6 +1450,21 @@
       cancelled: "Cancelled",
     };
     return labels[status] || "Status unavailable";
+  }
+
+  function batchJobDisplayStatus(job) {
+    const stoppedStatuses = [
+      "billing_uncertain",
+      "failed",
+      "permanent_failure",
+      "paused",
+    ];
+    const title = job?.stop_reason_title;
+    return stoppedStatuses.includes(job?.status)
+      && typeof title === "string"
+      && title.trim()
+      ? title.trim()
+      : batchJobStatusText(job?.status);
   }
 
   function chooseOne(title, choices, selectedValue, onChoose, icon = "caretDown") {
@@ -4388,8 +4403,9 @@
         panel.append(group);
       }
     }
-    const canStart = batchJob?.continue_available !== true && (
-      batchPlan || batchJob?.status === "paused"
+    const canStart = Boolean(batchPlan) || (
+      batchJob?.status === "paused"
+      && batchJob?.continue_available !== true
     );
     if (canStart && (
       !batchJob?.job_id
@@ -4397,7 +4413,9 @@
       || ["completed", "needs_review", "failed", "billing_uncertain", "cancelled"].includes(batchJob.status)
     )) {
       const modeLabel = node("div", "field-label", "Recording choice");
-      const pausedMode = batchJob?.status === "paused";
+      const pausedMode = batchJob?.status === "paused"
+        && !batchPlan
+        && batchJob?.continue_available !== true;
       const selectedMode = pausedMode ? (batchJob.mode || "mock") : batchMode;
       const mode = node("div", "segmented-control");
       mode.setAttribute("role", "group");
@@ -4496,11 +4514,11 @@
         }
       }
       const actionButton = button(
-        batchJob?.status === "paused"
+        pausedMode
           ? "Resume Story Production"
           : "Start Story Production",
         "button-primary button-wide",
-        batchJob?.status === "paused" ? resumeBatchJob : startBatchJob,
+        pausedMode ? resumeBatchJob : startBatchJob,
         {
           disabled: batchBusy || (
             selectedMode === "execute"
@@ -4578,7 +4596,7 @@
         const jobChoices = batchRecentJobs.map((job) => ({
           value: job.job_id,
           label: job.adventure_title || job.adventure_id || job.package_id || "Saved story",
-          meta: `${batchJobStatusText(job.status)} · ${batchSafeCount(job.story_pieces_ready, batchSafeCount(job.completed_items))} / ${batchSafeCount(job.story_pieces_total, batchSafeCount(job.total_items))}`,
+          meta: `${batchJobDisplayStatus(job)} · ${batchSafeCount(job.story_pieces_ready, batchSafeCount(job.completed_items))} / ${batchSafeCount(job.story_pieces_total, batchSafeCount(job.total_items))}`,
         }));
         const selectedChoice = jobChoices.find(
           (choice) => choice.value === batchJob.job_id,
@@ -4641,7 +4659,7 @@
       panel.append(
         statusRow(
           "Status",
-          batchJob.stop_reason_title || batchJobStatusText(batchJob.status),
+          batchJobDisplayStatus(batchJob),
         ),
         statusRow("Progress", batchProgressMessage(batchJob)),
         statusRow(
