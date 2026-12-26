@@ -147,8 +147,9 @@ requesting the next stage:
 - The versioned **puzzle blueprint** contains exactly five ordered puzzle
   specifications, each linked to established fact IDs, the story purpose,
   player task, reasoning mechanism and pattern, answer, solvability proof,
-  earlier-clue dependencies, and progressive hints. Existing reserved-code,
-  answer-format, solution, and difficulty checks remain in force.
+  earlier-clue dependencies, and   progressive hints. Strict four-digit format, distinct answers, solution,
+  and difficulty checks remain in force; retired telephone control and
+  historical theme dial codes do not restrict answers.
 - Additive puzzle evidence has a separate stable ID namespace and is linked
   to the opportunity stage and the puzzle that uses it. Its disclosure stage
   is fixed to that opportunity stage, and its source must be an established
@@ -351,7 +352,7 @@ change. A synthetic pass is not a substitute for this comparison.
   content pack, external store, or archive feature is implemented here.
 
 Deterministic validation can enforce shapes, references, answer formats,
-reserved codes, fact timing, and engine compatibility. It cannot prove
+answer uniqueness, fact timing, and engine compatibility. It cannot prove
 semantic entailment, emotional credibility, audio intelligibility, or
 creative quality. The puzzle review and Story Editor are model assessments;
 they are not owner approval or human playtest.

@@ -22,7 +22,7 @@ else:
     import prepared_fixture
 
 
-APPLICATION_VERSION = "0.1.62"
+APPLICATION_VERSION = "0.1.63"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 LOGGER = logging.getLogger("boomyers.mobile_interface")
 MAX_IMPORTED_PACKAGES = 8
@@ -950,7 +950,7 @@ class BooMyersApplication:
                 next_action="Refresh the player and retry the action once.",
             )
         action = body.get("action")
-        if action not in {
+        if not isinstance(action, str) or action not in {
             "start",
             "random",
             "answer",
@@ -966,6 +966,15 @@ class BooMyersApplication:
                 "unsupported_action",
                 "That gameplay action is not available.",
                 next_action="Choose a visible player control and try again.",
+            )
+        answer = body.get("answer") if action == "answer" else None
+        if action == "answer" and (
+            not isinstance(answer, str) or not re.fullmatch(r"\d{4}", answer)
+        ):
+            raise MobileInterfaceError(
+                "invalid_answer_format",
+                "Enter exactly four digits before submitting.",
+                next_action="Return to the keypad, keep any leading zeroes, and submit four digits.",
             )
         if self.options.get("silent_test_mode") is True:
             if action in {"start", "random"}:
@@ -1021,7 +1030,10 @@ class BooMyersApplication:
                         next_action="Preserve the current game and export a support report before retrying.",
                     )
                 recovery = self.engine.handle_mobile_action(
-                    action_code, action_id, output_wav=output_path
+                    action,
+                    action_id,
+                    answer=body.get("answer") if action == "answer" else None,
+                    output_wav=output_path,
                 )
                 if not recovery.get("success"):
                     raise MobileInterfaceError(
@@ -1140,19 +1152,6 @@ class BooMyersApplication:
                     )
                 active = state.get("active") is True
                 if action == "answer":
-                    answer = body.get("answer")
-                    if not isinstance(answer, str) or not re.fullmatch(r"\d{4}", answer):
-                        raise MobileInterfaceError(
-                            "invalid_answer_format",
-                            "Enter exactly four digits before submitting.",
-                            next_action="Return to the keypad, keep any leading zeroes, and submit four digits.",
-                        )
-                    if answer in self.engine.RESERVED_CODES:
-                        raise MobileInterfaceError(
-                            "reserved_answer_code",
-                            "That keypad sequence is reserved for a player control and cannot be submitted as a puzzle answer.",
-                            next_action="Enter a different four-digit answer.",
-                        )
                     if not active:
                         raise MobileInterfaceError(
                             "adventure_paused",
@@ -1160,7 +1159,6 @@ class BooMyersApplication:
                             status=409,
                             next_action="Resume the adventure before submitting an answer.",
                         )
-                    code = answer
                 else:
                     required_active = action in {
                         "hint",
@@ -1217,16 +1215,6 @@ class BooMyersApplication:
                                 ),
                                 next_action=error.next_action,
                             ) from error
-                        code = None
-                    else:
-                        code = {
-                            "hint": "0101",
-                            "replay": "0202",
-                            "recap": "0303",
-                            "pause": "0404",
-                            "resume": "0505",
-                            "end": "9999",
-                        }.get(action)
                     if action == "resume" and active:
                         return {
                             "status": "unchanged",
@@ -1234,12 +1222,6 @@ class BooMyersApplication:
                             "state": self.state(),
                             "audio_url": None,
                         }
-                    if action != "replay_hint" and code is None:
-                        raise MobileInterfaceError(
-                            "unsupported_action",
-                            "That action is not available in the current state.",
-                            next_action="Refresh the player and choose an enabled control.",
-                        )
                     if action == "end" and type(state.get("active")) is not bool:
                         raise MobileInterfaceError(
                             "invalid_game_state",
@@ -1249,7 +1231,10 @@ class BooMyersApplication:
                         )
                 if action != "replay_hint":
                     result = self.engine.handle_mobile_action(
-                        code, action_id, output_wav=output_path
+                        action,
+                        action_id,
+                        answer=answer if action == "answer" else None,
+                        output_wav=output_path,
                     )
                     if not result["success"]:
                         raise MobileInterfaceError(

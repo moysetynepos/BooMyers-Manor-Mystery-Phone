@@ -838,10 +838,6 @@ class ProductionLiveTestControls(unittest.TestCase):
     def test_failure_categories_cover_independent_production_rules(self):
         cases = (
             (
-                "stage_answer_reserved",
-                lambda case: case["stages"][0].update(answer="1101"),
-            ),
-            (
                 "stage_answer_duplicate",
                 lambda case: case["stages"][1].update(
                     answer=case["stages"][0]["answer"]

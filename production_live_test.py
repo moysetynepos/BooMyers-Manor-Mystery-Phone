@@ -118,7 +118,6 @@ def _validation_category(error):
         ("the case must contain exactly", "case_stage_count_mismatch"),
         ("is missing or out of order", "stage_sequence_invalid"),
         ("answer must be a four-digit string", "stage_answer_format_invalid"),
-        ("uses a reserved telephone code", "stage_answer_reserved"),
         ("repeats an earlier answer", "stage_answer_duplicate"),
         ("has an invalid number of dialogue turns", "stage_dialogue_turn_count_invalid"),
         ("has an invalid speaker-tagged turn", "stage_dialogue_turn_invalid"),

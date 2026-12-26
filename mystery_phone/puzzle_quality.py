@@ -357,9 +357,7 @@ def deterministic_quality_diagnostics(
         if not isinstance(answer, str) or not re.fullmatch(r"\d{4}", answer):
             diagnostics.append("stage_answer_format_invalid")
         else:
-            if answer in reserved_codes or answer.endswith(
-                ("01", "02", "03", "04", "05")
-            ):
+            if answer in reserved_codes:
                 diagnostics.append("stage_answer_reserved")
             if answer in answers:
                 diagnostics.append("stage_answer_duplicate")

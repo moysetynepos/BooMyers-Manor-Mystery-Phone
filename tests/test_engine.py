@@ -1388,19 +1388,22 @@ class MysteryEngineTests(unittest.TestCase):
             sum(engine.STAGE_COUNT_WEIGHTS[5][stage] for stage in (5, 6, 7)),
         )
 
-    def test_case_rejects_reserved_codes_duplicate_answers_and_bad_stage_counts(self):
-        for answers in (
-            ["1101", "3157", "4289", "5468", "7286"],
-            ["1206", "1206", "4289", "5468", "7286"],
-        ):
-            with self.subTest(answers=answers):
-                with self.assertRaises(ValueError):
-                    engine.validate_case_data(valid_case(answers), max_lives=5)
+    def test_case_rejects_duplicate_and_non_four_digit_answers(self):
+        with self.assertRaises(ValueError):
+            engine.validate_case_data(
+                valid_case(["1206", "1206", "4289", "5468", "7286"]),
+                max_lives=5,
+            )
+
+        malformed = valid_case()
+        malformed["stages"][0]["answer"] = "123"
+        with self.assertRaisesRegex(ValueError, "four-digit string"):
+            engine.validate_case_data(malformed, max_lives=5)
 
         with self.assertRaisesRegex(ValueError, "between five and ten"):
             engine.validate_case_data({**valid_case(), "stages": []}, max_lives=5)
 
-    def test_all_theme_and_random_surprise_codes_are_rejected_as_puzzle_answers(self):
+    def test_all_theme_and_random_surprise_codes_are_valid_puzzle_answers(self):
         dial_codes = {
             f"{theme_code}0{difficulty}"
             for theme_code in (*engine.THEMES, "50")
@@ -1409,12 +1412,10 @@ class MysteryEngineTests(unittest.TestCase):
         self.assertEqual(len(dial_codes), 130)
         for answer in dial_codes:
             with self.subTest(answer=answer):
-                case = valid_case()
-                case["stages"][0]["answer"] = answer
-                with self.assertRaisesRegex(
-                    ValueError, "stage 1 answer uses a reserved telephone code"
-                ):
-                    engine.validate_case_data(case, max_lives=5)
+                engine.validate_case_data(
+                    valid_case([answer, "3157", "4289", "5468", "7286"]),
+                    max_lives=5,
+                )
 
     def test_puzzle_validator_keeps_correctness_checks_and_requires_mechanism_variety(self):
         case = valid_case()
@@ -3864,7 +3865,7 @@ class MysteryEngineTests(unittest.TestCase):
             operator_lines,
             [
                 "Your case is still active. Repeating stage 1 of 5.",
-                "Your case is safely paused. Dial zero, five, zero, five whenever you are ready to resume.",
+                "Your case is safely paused. Use Resume in The Telephone whenever you are ready.",
                 "Welcome back. Resuming stage 1 of 5.",
             ],
         )

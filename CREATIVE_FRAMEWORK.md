@@ -3,8 +3,9 @@
 > **Scope:** This is the retained canonical creative-resource catalogue and
 > historical generation-context reference. Normal gameplay selects prepared
 > adventures from the registry; this document does not authorize live
-> generation. Classic Pirates, code 21, remains reserved but is retired from
-> active selection and Random Surprise. Assignment 24's current architecture
+> generation. Classic Pirates, theme code 21, remains retired from active
+> selection and Random Surprise; its historical metadata does not reserve
+> puzzle answers. Assignment 24's current architecture
 > is in [`DEVELOPMENT_BASELINE.md`](DEVELOPMENT_BASELINE.md).
 
 The local, provider-independent creative catalogue is implemented in
@@ -20,13 +21,13 @@ Random Surprise. Normal selection now has 19 active theme identities plus
 Random Surprise. Classic Pirates, Christmas Murder Mystery, The League of
 Gentlemen / Psychoville, Haunted Seaside Pier, Murder on the Midnight Crossing,
 and Murdoch Mysteries are retired but retain their canonical identities and
-reserved codes.
-The table preserves canonical identities and code assignments, not a guarantee
-that an adventure package is available. Each active theme keeps its five
-established difficulty choices, `TT01` through `TT05`; `TT` below is the
-two-digit theme code.
+historical theme codes.
+The table preserves canonical identities and historical code assignments,
+not a guarantee that an adventure package is available. These assignments are
+metadata only; The Telephone selects prepared stories from its library and
+does not use theme dial codes as player controls or reserve them from answers.
 
-| Theme code | Difficulty codes | Theme status and profile |
+| Theme code | Historical difficulty codes | Theme status and profile |
 | --- | --- | --- |
 | `11` | `1101`–`1105` | Save Santa — `save_santa`: American Santa (70) or British Father Christmas (30) |
 | `12` | `1201`–`1205` | **Retired: Christmas Murder Mystery** — `christmas_murder_mystery`: period or modern |
@@ -55,25 +56,19 @@ two-digit theme code.
 | `47` | `4701`–`4705` | Midnight Conservatory — `midnight_conservatory`: historical or modern conservatory |
 | `50` | `5001`–`5005` | Random Surprise — `random_surprise`: selects an eligible unplayed prepared ordinary adventure from active themes |
 
-All canonical theme identities and existing dial-code assignments are
+All canonical theme identities and historical theme-code assignments are
 preserved. The nine allocations made by Assignment 21A are `26`, `27`, `28`,
-`29`, `35`, `36`, `45`, `46`, and `47`. A code remains reserved even when its
-theme is retired or no prepared adventure is available.
+`29`, `35`, `36`, `45`, `46`, and `47`. Each theme code remains assigned to
+its canonical identity even when that theme is retired or unavailable.
 
-All 130 dial allocations remain reserved: 125 historical theme/difficulty
-codes across all 25 themes, including retired themes, and five Random Surprise
-choices. The allocations were checked against system/replay/Christmas commands
-and Easter-egg codes; there are no conflicts. There are 100 active launch
-codes: five difficulties for each of 19 themes plus five Random Surprise
-choices.
-New theme choices are also reserved against puzzle answers. Random Surprise
-selects among the 19 active adventure themes, carries the requested difficulty
-into the selected case, and cannot select itself.
+All 130 historical theme/difficulty allocations remain unchanged for reference:
+125 codes across all 25 themes, including retired themes, and five Random
+Surprise values. They are not active launch codes and do not conflict with
+four-digit puzzle answers. Random Surprise selects among the 19 active
+adventure themes and cannot select itself.
 
-The spoken `0000` directory has been updated. The printable Switchboard
-Directory/card is not maintained in this repository; update that owner-held
-artifact separately before physical play. No printable asset was generated
-or deployed for this assignment.
+The former rotary directory and printed dial-code card are retired. Use The
+Telephone's Adventure Library and its on-screen gameplay controls.
 
 ### Existing descriptions revised
 

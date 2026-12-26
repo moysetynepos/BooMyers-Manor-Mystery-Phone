@@ -193,16 +193,17 @@ response to this contract.
 
 ## Deterministic validation and diagnostics
 
-Machine-verifiable checks reject malformed four-digit strings, duplicate or
-reserved codes, invalid stage order/count, malformed clue and hint structure,
+Machine-verifiable checks reject malformed four-digit strings, duplicate
+answers, invalid stage order/count, malformed clue and hint structure,
 unsupported styles or patterns, repeated mechanisms or reasoning patterns,
 invalid earlier-clue references, answer-revealing clue/hint sequences, and
 obvious visual-only instructions.
 Leading zeroes remain strings through proof checks, review comparison, and the
 telephone interface. The standard telephone letter mapping is `2=ABC`,
 `3=DEF`, `4=GHI`, `5=JKL`, `6=MNO`, `7=PQRS`, `8=TUV`, and `9=WXYZ`.
-The spoken `0000` directory now states this mapping, including that 0 and 1
-have no letters; generation and review prompts use the same mapping. Puzzles
+Generation and review prompts share this mapping; zero and one have no
+letters. Retired control codes and historical theme dial assignments do not
+restrict four-digit puzzle answers. Puzzles
 must not assume a mobile-keypad variant or any convention not supplied to the
 player.
 
@@ -317,21 +318,22 @@ same progressive and non-revealing checks. The reviewer also checks that the
 final clue is a satisfying, fair challenge for the story's climax. Level 2 is
 permitted for that final puzzle, not required.
 
-The production safety architecture, dial codes, theme catalog, prepared-audio
-workflow, life accounting, and recovery behavior are unchanged.
+The production safety architecture, theme metadata, prepared-audio workflow,
+life accounting, and recovery behavior remain unchanged.
 
 ## Offline benchmark and remaining limits
 
 `tests/fixtures/puzzle_quality_benchmark.json` contains synthetic,
 non-production examples for each level and cases for direct leakage,
 over-simple arithmetic, wrong/ambiguous answers, missing evidence, malformed
-and reserved answers, visual-only clues, and weak hints. The separate
-`tests/test_puzzle_calibration.py` exhaustively checks the 18 curated reference
-models, the editorial source-fragment ledger, and answer-blind calibration subset. Tests also cover mechanism and
-reasoning-pattern repetition, proof formatting, leading zeroes, reviewer
-contracts, cross-stage dependencies, and the Christmas level cap. These
-fixtures are separate from production adventures and contain no generated
-Christmas material.
+and answers that formerly resembled control codes, visual-only clues, and weak
+hints. The separate `tests/test_puzzle_calibration.py` exhaustively checks the
+18 curated reference models, the editorial source-fragment ledger, and the
+answer-blind calibration subset. Tests also cover mechanism and reasoning-
+pattern repetition, proof formatting, leading zeroes, reviewer contracts,
+cross-stage dependencies, and the Christmas level cap. These fixtures are
+separate from production adventures and contain no generated Christmas
+material.
 
 The existing metadata supports lightweight repetition tracking, but style tags
 are broad and depend on accurate generation/review classification. No

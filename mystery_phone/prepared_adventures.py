@@ -807,10 +807,7 @@ def _validate_case(adventure, adventure_id, revision):
                 field += ".dialogue_turns"
             elif "dialogue" in message:
                 field += ".caller_speech"
-        if "reserved telephone code" in message:
-            code = "reserved_answer_collision"
-            field += ".answer"
-        elif "repeats an earlier answer" in message:
+        if "repeats an earlier answer" in message:
             code = "duplicate_answer"
             field += ".answer"
         elif "proof" in message:

@@ -895,7 +895,7 @@ class ModularGenerationTests(unittest.TestCase):
         self.assertNotIn("synthetic_theme", prompts[1])
         self.assertEqual(len(case["stages"]), 5)
 
-    def test_modular_puzzle_blueprint_rejects_all_theme_dial_codes_as_answers(self):
+    def test_modular_puzzle_blueprint_accepts_historical_theme_codes_as_answers(self):
         dial_codes = {
             f"{theme_code}0{difficulty}"
             for theme_code in (*engine.THEMES, "50")
@@ -906,13 +906,36 @@ class ModularGenerationTests(unittest.TestCase):
             with self.subTest(answer=answer):
                 blueprint = copy.deepcopy(self.puzzles)
                 blueprint["puzzles"][0]["answer"] = answer
-                with self.assertRaisesRegex(
-                    modular_generation.ModularGenerationError,
-                    "puzzle_blueprint_answer_invalid",
-                ):
-                    modular_generation._validate_puzzle_blueprint(
-                        blueprint, self.foundation, engine.RESERVED_CODES
-                    )
+                blueprint["puzzles"][0]["solvability_proof"] = (
+                    f"The available facts uniquely support the four digits {answer}."
+                )
+                validated = modular_generation._validate_puzzle_blueprint(
+                    blueprint, self.foundation, engine.RESERVED_CODES
+                )
+                self.assertEqual(validated["puzzles"][0]["answer"], answer)
+
+    def test_modular_puzzle_blueprint_accepts_retired_control_and_year_answers(self):
+        for answer in (
+            "0101",
+            "0303",
+            "1405",
+            "1895",
+            "1939",
+            "1940",
+            "1999",
+            "8766",
+            "9999",
+        ):
+            with self.subTest(answer=answer):
+                blueprint = copy.deepcopy(self.puzzles)
+                blueprint["puzzles"][0]["answer"] = answer
+                blueprint["puzzles"][0]["solvability_proof"] = (
+                    f"The available facts uniquely support the four digits {answer}."
+                )
+                validated = modular_generation._validate_puzzle_blueprint(
+                    blueprint, self.foundation, engine.RESERVED_CODES
+                )
+                self.assertEqual(validated["puzzles"][0]["answer"], answer)
 
     def test_modular_puzzle_blueprint_rejects_answer_disclosed_across_hints(self):
         blueprint = copy.deepcopy(self.puzzles)
@@ -1172,7 +1195,7 @@ class ModularGenerationTests(unittest.TestCase):
             )
 
         invalid = copy.deepcopy(self.puzzles)
-        invalid["puzzles"][0]["answer"] = "0101"
+        invalid["puzzles"][0]["answer"] = "101"
         with self.assertRaisesRegex(
             modular_generation.ModularGenerationError,
             "puzzle_blueprint_answer_invalid",

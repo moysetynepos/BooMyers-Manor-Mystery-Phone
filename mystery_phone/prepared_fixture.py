@@ -181,8 +181,10 @@ def operator_soundcheck_wav(sample_rate=8000):
     return _wav("operator_soundcheck", sample_rate)
 
 
-def _fixture_case(*, reserved_answer=False):
-    answers = ("2101", "7319") if reserved_answer else ("2846", "7319")
+def _fixture_case(*, answer_codes=None):
+    answers = tuple(answer_codes or ("2846", "7319"))
+    if len(answers) != 2:
+        raise ValueError("The deterministic fixture requires two answer codes.")
     style = engine.PUZZLE_STYLES[0]
     return {
         "case_title": FIXTURE_TITLE,
@@ -282,14 +284,14 @@ def build_fixture_package(
     missing_event=None,
     corrupt_event=None,
     wrong_format_event=None,
-    reserved_answer=False,
+    answer_codes=None,
     missing_review=False,
     written_only=False,
 ):
     """Create a deterministic package; fixture recordings are synthetic tones."""
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    case = _fixture_case(reserved_answer=reserved_answer)
+    case = _fixture_case(answer_codes=answer_codes)
     adventure = {
         "adventure_id": adventure_id,
         "revision": revision,

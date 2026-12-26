@@ -507,7 +507,11 @@ def _verify_fixture_rendering(state, temp_root):
             raise AudioReadinessError("cache_reuse_failed")
 
         replay_path = media_directory / "replay.wav"
-        engine.handle_dial("0202", str(replay_path))
+        engine.handle_mobile_action(
+            "replay",
+            "a" * 32,
+            output_wav=str(replay_path),
+        )
         if (
             tts_call_count != calls_before_cache_reuse
             or replay_path.read_bytes()

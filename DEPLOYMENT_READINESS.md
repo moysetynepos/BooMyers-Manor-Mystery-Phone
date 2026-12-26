@@ -144,13 +144,13 @@ troubleshoot.
    available, stop after the prerecorded demo rather than overwrite the
    existing save.
 5. With that state-preservation gate satisfied, start exactly one ordinary
-   non-Christmas mystery from the handset (for example `3101`, if that theme
-   is desired). This is the first rehearsal step that requires internet,
+   non-Christmas mystery from The Telephone's Adventure Library. This is the
+   first rehearsal step that requires internet,
    Gemini credentials, and potentially billable story/review/TTS requests.
    Do not use the Christmas preparation or scheduled-call path.
-6. Confirm the opening plays, then dial `0404` to pause and `0505` to resume.
-   Verify the same case/stage resumes and the expected audio plays. Exercise
-   only basic gameplay; do not start another theme or give up (`9999`). Leave
+6. Confirm the opening plays, then use The Telephone's Pause and Resume
+   buttons. Verify the same case/stage resumes and the expected audio plays.
+   Exercise only basic gameplay; do not start another theme or give up. Leave
    the case paused if the owner wants its current progress retained.
 7. Recheck the saved game and confirm both Christmas automations are still
    Off. If using a pre-rehearsal data backup to restore an older playable

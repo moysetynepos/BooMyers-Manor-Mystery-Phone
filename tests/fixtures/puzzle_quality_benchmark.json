@@ -207,9 +207,9 @@
       }
     },
     {
-      "id": "reserved-answer",
+      "id": "retired-control-code-answer",
       "difficulty": 1,
-      "expected": "stage_answer_reserved",
+      "expected": "accepted",
       "stage": {
         "stage": 1,
         "puzzle_style": "logical_elimination",

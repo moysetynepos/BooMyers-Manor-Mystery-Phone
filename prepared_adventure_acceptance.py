@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 from datetime import datetime
+import uuid
 from unittest.mock import patch
 
 from mystery_phone import engine, prepared_adventures
@@ -56,6 +57,14 @@ def run_acceptance():
     results = []
     outcome = "failed"
     failure_stage = "acceptance_setup"
+
+    def telephone_action(action):
+        return engine.handle_mobile_action(
+            action,
+            uuid.uuid4().hex,
+            output_wav=str(output_path),
+        )
+
     try:
         with tempfile.TemporaryDirectory(prefix="boomyers-a24-") as directory:
             root = Path(directory)
@@ -133,14 +142,20 @@ def run_acceptance():
                     side_effect=_provider_failure(calls, "external_http"),
                 ))
 
-                if not engine.handle_dial("2701", str(output_path)):
+                if not engine.start_prepared_adventure(
+                    FIXTURE_ID,
+                    output_wav=str(output_path),
+                ):
                     raise AcceptanceCheckError(
-                        "Theme/difficulty selection did not start."
+                        "Prepared adventure selection did not start."
                     )
                 active = engine.load_state()
                 active_id = active["prepared_adventure_id"]
                 active_revision = active["prepared_revision"]
-                if engine.handle_dial("2701", str(output_path)):
+                if engine.start_prepared_adventure(
+                    FIXTURE_ID,
+                    output_wav=str(output_path),
+                ):
                     raise AcceptanceCheckError(
                         "An active adventure was replaced."
                     )
@@ -157,7 +172,7 @@ def run_acceptance():
                         "Wrong-answer life count was not retained."
                     )
                 for _ in range(3):
-                    if not engine.handle_dial("0101", str(output_path)):
+                    if not telephone_action("hint"):
                         raise AcceptanceCheckError(
                             "Prepared hint playback failed."
                         )
@@ -165,8 +180,13 @@ def run_acceptance():
                     raise AcceptanceCheckError(
                         "Progressive hints did not advance."
                     )
-                for code in ("0202", "0303", "0404", "0505", "2846", "7319"):
-                    if not engine.handle_dial(code, str(output_path)):
+                for action in ("replay", "recap", "pause", "resume"):
+                    if not telephone_action(action):
+                        raise AcceptanceCheckError(
+                            "A prepared gameplay action did not complete."
+                        )
+                for answer in ("2846", "7319"):
+                    if not engine.handle_dial(answer, str(output_path)):
                         raise AcceptanceCheckError(
                             "A prepared gameplay action did not complete."
                         )
@@ -175,15 +195,18 @@ def run_acceptance():
                         "The success ending did not complete."
                     )
 
-                if not engine.handle_dial("5001", str(output_path)):
+                if not engine.start_prepared_adventure(
+                    "a24-lantern-room-rehearsal-alt",
+                    output_wav=str(output_path),
+                ):
                     raise AcceptanceCheckError(
-                        "Random Surprise did not select remaining content."
+                        "Named selection did not start remaining content."
                     )
                 if engine.load_state()["prepared_adventure_id"] == active_id:
                     raise AcceptanceCheckError(
-                        "Random Surprise selected played content."
+                        "Named selection chose the adventure that just completed."
                     )
-                if not engine.handle_dial("9999", str(output_path)):
+                if not telephone_action("end"):
                     raise AcceptanceCheckError(
                         "Give-up ending did not complete."
                     )
