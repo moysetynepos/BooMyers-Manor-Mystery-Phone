@@ -620,8 +620,11 @@ for (const test of [
         self.assertIn("billing_acknowledgement", continue_dialog)
         self.assertIn("verified_clips", continue_dialog)
         self.assertIn("remaining requests needed to finish", continue_dialog)
+        self.assertIn("maximum_request_limit", continue_dialog)
         self.assertIn("verification_token", continue_dialog)
         self.assertIn("hard_request_limit", continue_dialog)
+        self.assertIn('scrollableConfirmation: true', continue_dialog)
+        self.assertIn('limit.value.trim() === ""', continue_dialog)
 
         self.assertIn("ambience-repair-asset-id", JAVASCRIPT)
         self.assertIn("ambience-repair-report-name", JAVASCRIPT)
@@ -652,8 +655,9 @@ for (const test of [
             self.assertIn(property_name, wrapping.group(1))
         self.assertRegex(
             STYLESHEET,
+            r"\.application-dialog\[open\]\.scrollable-confirmation-dialog,\s*"
             r"\.application-dialog\[open\]\.repair-confirmation-dialog\s*\{"
-            r"[^}]*max-height:\s*min\(88dvh,\s*88vh\)",
+            r"[^}]*max-height:\s*min\(88dvh,\s*88vh\)[^}]*overflow:\s*hidden",
         )
         self.assertRegex(
             STYLESHEET,
@@ -662,17 +666,193 @@ for (const test of [
         )
         self.assertRegex(
             STYLESHEET,
-            r"\.application-dialog\[open\]\.repair-confirmation-dialog "
-            r"\.dialog-content\s*\{[^}]*min-height:\s*0[^}]*"
+            r"\.application-dialog\[open\]\.scrollable-confirmation-dialog "
+            r"\.dialog-content,\s*\.application-dialog\[open\]"
+            r"\.repair-confirmation-dialog \.dialog-content\s*\{"
+            r"[^}]*min-height:\s*0[^}]*"
             r"flex:\s*1 1 auto[^}]*overflow-y:\s*auto[^}]*"
             r"-webkit-overflow-scrolling:\s*touch",
         )
         self.assertRegex(
             STYLESHEET,
+            r"\.application-dialog\[open\]\.scrollable-confirmation-dialog "
+            r"\.dialog-actions,\s*\.application-dialog\[open\]"
+            r"\.scrollable-confirmation-dialog \.dialog-actions \.button,\s*"
             r"\.application-dialog\[open\]\.repair-confirmation-dialog "
             r"\.dialog-actions[^}]*flex-shrink:\s*0",
         )
+        self.assertIn(".continue-dialog-content { display: grid; gap: 8px; }", STYLESHEET)
+        self.assertIn(".surface-card {", STYLESHEET)
+        self.assertRegex(
+            STYLESHEET,
+            r"\.ambience-repair-report-name\s*\{[^}]*"
+            r"display:\s*inline[^}]*white-space:\s*normal",
+        )
         self.assertIn("dialog:not([open]) { display: none; }", STYLESHEET)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
+    def test_continue_dialog_dom_flow_handles_empty_limits_and_stale_tokens(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+class Element {
+  constructor(tag, className = "", text = "") {
+    this.tagName = tag;
+    this.className = className;
+    this.textContent = text;
+    this.children = [];
+    this.attributes = {};
+    this.listeners = {};
+    this.dataset = {};
+    this.classList = {
+      values: new Set(),
+      toggle: (name, enabled) => {
+        if (enabled) this.classList.values.add(name);
+        else this.classList.values.delete(name);
+      },
+    };
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.open = false;
+  }
+  append(...items) { this.children.push(...items); }
+  replaceChildren(...items) { this.children = items; }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  removeAttribute(name) { delete this.attributes[name]; }
+  addEventListener(name, listener) { this.listeners[name] = listener; }
+  querySelector(selector) {
+    return walk(this).find((element) => element.className === selector.slice(1));
+  }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+}
+function walk(element) {
+  return [element, ...element.children.flatMap((child) => walk(child))];
+}
+const dialog = new Element("dialog");
+const dialogIcon = new Element("div");
+const dialogTitle = new Element("h2");
+const dialogContent = new Element("div");
+const dialogActions = new Element("div");
+dialog.append(dialogIcon, dialogTitle, dialogContent, dialogActions);
+const verification = {
+  job_id: "a".repeat(32),
+  plan_hash: "b".repeat(64),
+  verification_token: "c".repeat(64),
+  verified_clips: 3,
+  total_clips: 3,
+  remaining_requests: 0,
+  already_sent: 0,
+  minimum_request_limit: 0,
+  maximum_request_limit: 250,
+  billing_may_have_occurred: true,
+  billing_acknowledgement: "The interrupted request may already have been billed.",
+};
+let apiCall = async () => { throw new Error("409 continue_verification_stale"); };
+let renderSawBusy = null;
+let savedJob = null;
+const context = {
+  dialog,
+  dialogIcon,
+  dialogTitle,
+  dialogContent,
+  dialogActions,
+  currentPage: "production",
+  batchBusy: false,
+  node: (tag, className = "", text = "") => new Element(tag, className, text),
+  svgIcon: () => new Element("svg"),
+  button: (label, className, action, options = {}) => {
+    const element = new Element("button", className, label);
+    element.action = action;
+    element.id = options.id || "";
+    element.disabled = Boolean(options.disabled);
+    return element;
+  },
+  document: {
+    getElementById: (id) => walk(dialog).find((element) => element.id === id) || null,
+  },
+  api: (...args) => apiCall(...args),
+  rememberBatchJob: (job) => { savedJob = job; },
+  scheduleBatchProgress: () => {},
+  renderProduction: () => { renderSawBusy = context.batchBusy; },
+  formatErrorForDisplay: (error) => error.message,
+};
+vm.createContext(context);
+vm.runInContext([
+  __BATCH_SAFE_COUNT__,
+  __SET_DIALOG__,
+  __SHOW_DIALOG_ERROR__,
+  __SHOW_CONTINUE__,
+].join("\n"), context, { timeout: 1000 });
+context.showContinueBatchDialog(verification);
+const elements = walk(dialog);
+const limit = elements.find((element) => element.id === "continue-request-limit");
+const approval = elements.find((element) => element.id === "continue-spend-approval");
+const continueButton = elements.find((element) => element.id === "confirm-batch-continue");
+assert.ok(limit && approval && continueButton);
+assert.equal(limit.min, "0");
+assert.equal(limit.max, "250");
+assert.match(
+  elements.map((element) => element.textContent).join(" "),
+  /3 of 3 clips verified intact on disk/,
+);
+assert.match(
+  elements.map((element) => element.textContent).join(" "),
+  /may already have been billed by Google/,
+);
+assert.ok(dialog.classList.values.has("scrollable-confirmation-dialog"));
+approval.checked = true;
+limit.value = "";
+limit.listeners.input();
+approval.listeners.change();
+assert.equal(continueButton.disabled, true);
+limit.value = "0";
+limit.listeners.input();
+assert.equal(continueButton.disabled, false);
+(async () => {
+  await continueButton.action({ currentTarget: continueButton });
+  assert.match(
+    walk(dialog).map((element) => element.textContent).join(" "),
+    /409 continue_verification_stale/,
+  );
+  assert.equal(continueButton.disabled, false);
+  apiCall = async (path, options) => {
+    assert.equal(path, `api/batch-production/jobs/${verification.job_id}/continue`);
+    assert.equal(options.method, "POST");
+    const payload = JSON.parse(options.body);
+    assert.equal(payload.hard_request_limit, 0);
+    assert.equal(payload.confirm_continue, true);
+    assert.equal(payload.confirm_spend, true);
+    return { job_id: verification.job_id, status: "queued" };
+  };
+  await continueButton.action({ currentTarget: continueButton });
+  assert.equal(savedJob.status, "queued");
+  assert.equal(renderSawBusy, false);
+  assert.equal(dialog.open, false);
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        for marker, function in (
+            ("__BATCH_SAFE_COUNT__", _function_source("batchSafeCount")),
+            ("__SET_DIALOG__", _function_source("setDialog")),
+            ("__SHOW_DIALOG_ERROR__", _function_source("showDialogError")),
+            ("__SHOW_CONTINUE__", _function_source("showContinueBatchDialog")),
+        ):
+            source = source.replace(marker, json.dumps(function))
+        with tempfile.TemporaryDirectory(prefix="boomyers-continue-dialog-") as directory:
+            script_path = Path(directory) / "continue-dialog.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
     def test_sound_archive_exports_render_copyable_dialog_controls_in_node(self):
@@ -2808,6 +2988,7 @@ function walk(element) {
 const failed = {
   job_id: "11111111111111111111111111111111",
   status: "billing_uncertain",
+  continue_available: true,
   adventure_id: "re_arklay_quarantine_line",
   failure_summary: "The provider request timed out before its result could be confirmed. It may have been billed. Do not repeat it; check provider billing before starting a new plan.",
   completed_items: 87,
@@ -2821,6 +3002,7 @@ const failed = {
 const review = {
   job_id: "22222222222222222222222222222222",
   status: "paused",
+  continue_available: true,
   adventure_title: "The Arklay Quarantine Line",
   completed_items: 87,
   total_items: 98,
@@ -2863,7 +3045,12 @@ const context = {
   batchAdventureFile: null,
   batchProductionFile: null,
   batchAudioScriptFile: null,
-  batchPlan: null,
+  batchPlan: {
+    plan_hash: "a".repeat(64),
+    request_count: 11,
+    event_count: 10,
+    model_counts: {},
+  },
   batchJob: failed,
   batchRecentJobs: [failed, review],
   batchMode: "offline-assets",
@@ -2876,6 +3063,7 @@ const context = {
   batchPollingTimer: null,
   currentPage: "production",
   importSavedPackage: () => {},
+  verifyAndContinueBatchJob: () => {},
   node: (tag, className = "", text = "") => new Element(tag, className, text),
   card: (title) => new Element("section", "surface-card", title),
   batchJsonPicker: (title) => new Element("label", "file-picker", title),
@@ -2928,6 +3116,12 @@ assert.ok(walk(app).some((element) =>
   element.textContent === failed.failure_summary
 ));
 const legacyElements = walk(app);
+assert.equal(legacyElements.some((element) =>
+  element.textContent === "Start Story Production"
+), false);
+assert.equal(legacyElements.some((element) =>
+  element.textContent === "Resume Story Production"
+), false);
 assert.ok(legacyElements.some((element) =>
   element.textContent === "Paid requests sent 0 / 0"
 ));
@@ -2947,7 +3141,7 @@ assert.deepEqual(choices.map((choice) => choice.label), [
 ]);
 assert.deepEqual(choices.map((choice) => choice.meta), [
   "Stopped; provider result may be uncertain · 87 / 98",
-  "Safely paused · 87 / 98",
+  "Safely paused · 120 / 208",
 ]);
 assert.equal(context.batchJob.job_id, review.job_id);
 const elements = walk(app);
@@ -2958,8 +3152,14 @@ assert.ok(elements.some((element) =>
   element.textContent === "Story pieces ready 120 / 208 ready · 61 newly recorded · 59 cached · 88 remaining"
 ));
 assert.ok(elements.some((element) =>
-  element.textContent.includes("Mixing scenes: 24 of 57 ready")
+  element.textContent.includes("Production is safely paused between items.")
 ));
+assert.ok(elements.some((element) =>
+  element.textContent === "Continue Interrupted Production"
+));
+assert.equal(elements.some((element) =>
+  element.textContent === "Resume Story Production"
+), false);
 assert.equal(elements.some((element) =>
   element.textContent.includes("mix:24/57")
 ), false);
@@ -2985,7 +3185,9 @@ assert.ok(links.some((link) =>
   link.textContent === "Download Prepared Package"
   && link.href === review.package_endpoint
 ));
-let visible = elements;
+context.batchJob = { ...review, continue_available: false };
+context.renderProduction();
+let visible = walk(app);
 assert.ok(visible.some((element) =>
   element.textContent === "Reusable Operator phrases are locked for this saved job. Check a new story to change this choice."
 ));

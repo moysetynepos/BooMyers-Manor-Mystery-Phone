@@ -624,6 +624,7 @@
     actions = [],
     danger = false,
     repairConfirmation = false,
+    scrollableConfirmation = false,
   }) {
     dialogIcon.replaceChildren(svgIcon(icon, 30));
     dialogTitle.textContent = title;
@@ -632,6 +633,10 @@
     if (content) dialogContent.append(content);
     dialog.dataset.destructive = danger ? "true" : "false";
     dialog.classList.toggle("repair-confirmation-dialog", repairConfirmation);
+    dialog.classList.toggle(
+      "scrollable-confirmation-dialog",
+      scrollableConfirmation,
+    );
     for (const action of actions) {
       const control = button(
         action.label,
@@ -666,6 +671,7 @@
       content: copy,
       danger: destructive,
       repairConfirmation,
+      scrollableConfirmation: repairConfirmation,
       actions: [
         {
           label: "Cancel",
@@ -1377,12 +1383,24 @@
     const status = job?.status;
     const stage = job?.stage;
     const message = job?.progress_message || job?.status_text;
+    if (["completed", "needs_review"].includes(status)) {
+      return "Step 3 of 3: Mixing finished scenes & packaging · Story package complete";
+    }
+    if (status === "cancelled") {
+      return "Production cancelled; saved work was preserved.";
+    }
+    if (["failed", "permanent_failure", "billing_uncertain"].includes(status)) {
+      return "Production stopped; review the reason below.";
+    }
+    if (status === "paused") {
+      return "Production is safely paused between items.";
+    }
+    if (status === "queued" && stage === "queued") return "Waiting to start...";
     if (
       typeof message === "string"
       && message.trim()
       && !/\bmix:\d+\/\d+\b/i.test(message)
     ) return message.trim();
-    if (status === "queued" && stage === "queued") return "Waiting to start...";
     if (["saved_recordings", "recording_verification"].includes(stage)) {
       return "Step 1 of 3: Checking saved recordings";
     }
@@ -1415,14 +1433,6 @@
         + "Packaging finished story..."
       );
     }
-    if (["completed", "needs_review"].includes(status)) {
-      return "Step 3 of 3: Mixing finished scenes & packaging · Story package complete";
-    }
-    if (status === "cancelled") return "Production cancelled; saved work was preserved.";
-    if (["failed", "billing_uncertain"].includes(status)) {
-      return "Production stopped; review the reason below.";
-    }
-    if (status === "paused") return "Production is safely paused between items.";
     return "Production progress is being checked.";
   }
 
@@ -4378,7 +4388,9 @@
         panel.append(group);
       }
     }
-    const canStart = batchPlan || batchJob?.status === "paused";
+    const canStart = batchJob?.continue_available !== true && (
+      batchPlan || batchJob?.status === "paused"
+    );
     if (canStart && (
       !batchJob?.job_id
       || batchJob.status === "paused"
@@ -4566,7 +4578,7 @@
         const jobChoices = batchRecentJobs.map((job) => ({
           value: job.job_id,
           label: job.adventure_title || job.adventure_id || job.package_id || "Saved story",
-          meta: `${batchJobStatusText(job.status)} · ${batchSafeCount(job.completed_items)} / ${batchSafeCount(job.total_items)}`,
+          meta: `${batchJobStatusText(job.status)} · ${batchSafeCount(job.story_pieces_ready, batchSafeCount(job.completed_items))} / ${batchSafeCount(job.story_pieces_total, batchSafeCount(job.total_items))}`,
         }));
         const selectedChoice = jobChoices.find(
           (choice) => choice.value === batchJob.job_id,
@@ -4627,7 +4639,10 @@
         )
         : `${storyPiecesReady} / ${storyPiecesTotal} ready`;
       panel.append(
-        statusRow("Status", batchJobStatusText(batchJob.status)),
+        statusRow(
+          "Status",
+          batchJob.stop_reason_title || batchJobStatusText(batchJob.status),
+        ),
         statusRow("Progress", batchProgressMessage(batchJob)),
         statusRow(
           "Paid requests sent",
@@ -6691,7 +6706,7 @@
       const verification = await api(
         `api/batch-production/jobs/${jobId}/continue-verification`,
       );
-      if (batchJob?.job_id === jobId) {
+      if (batchJob?.job_id === jobId && currentPage === "production") {
         showContinueBatchDialog(verification);
       }
     } catch (error) {
@@ -6714,7 +6729,10 @@
       verification?.minimum_request_limit,
       alreadySent + remaining,
     );
-    const maximum = 10000;
+    const maximum = batchSafeCount(
+      verification?.maximum_request_limit,
+      10000,
+    );
     const content = node("div", "continue-dialog-content");
     content.append(
       node(
@@ -6730,7 +6748,7 @@
       node(
         "p",
         "continue-verification-count",
-        `${verified} clips verified intact on disk · ${remaining} remaining requests needed to finish`,
+        `${verified} of ${total} clips verified intact on disk · ${remaining} remaining requests needed to finish`,
       ),
       node(
         "p",
@@ -6763,7 +6781,9 @@
       node(
         "span",
         "",
-        "I approve continuing this saved plan within the cumulative request limit above.",
+        verification?.billing_may_have_occurred === true
+          ? "I understand the interrupted request may already have been billed by Google, and approve continuing within the cumulative request limit above."
+          : "I approve continuing this saved plan within the cumulative request limit above.",
       ),
     );
     content.append(limitLabel, approvalLabel);
@@ -6771,6 +6791,7 @@
       icon: "info",
       title: "Continue interrupted production?",
       content,
+      scrollableConfirmation: true,
       actions: [
         {
           label: "Cancel",
@@ -6787,6 +6808,7 @@
             const requestLimit = Number(limit.value);
             if (
               approval.checked !== true
+              || limit.value.trim() === ""
               || !Number.isSafeInteger(requestLimit)
               || requestLimit < minimum
               || requestLimit > maximum
@@ -6818,6 +6840,7 @@
               rememberBatchJob(job);
               scheduleBatchProgress();
               dialog.close();
+              batchBusy = false;
               renderProduction();
             } catch (error) {
               showDialogError(formatErrorForDisplay(
@@ -6836,10 +6859,15 @@
       ],
     });
     const continueButton = document.getElementById("confirm-batch-continue");
+    if (!continueButton) {
+      showDialogError("The Continue confirmation control could not be created.");
+      return;
+    }
     const updateContinueButton = () => {
       const requestLimit = Number(limit.value);
       continueButton.disabled = (
         approval.checked !== true
+        || limit.value.trim() === ""
         || !Number.isSafeInteger(requestLimit)
         || requestLimit < minimum
         || requestLimit > maximum

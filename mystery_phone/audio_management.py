@@ -3159,6 +3159,12 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     "stage": error.stage,
                     "next_action": error.next_action,
                 })
+            except (OSError, ValueError):
+                return self._send_error(
+                    503,
+                    "Saved production files could not be verified safely.",
+                    code="continue_verification_unavailable",
+                )
             return self._send_json(200, verification)
         batch_job_match = re.fullmatch(
             r"/api/batch-production/jobs/([a-f0-9]{32})(?:/(report|import-report|package|progress|production-review-report))?",
@@ -4388,7 +4394,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 })
             try:
                 body = self._json_body()
-                if set(body) != {
+                if not isinstance(body, dict) or set(body) != {
                     "verification_token",
                     "confirm_continue",
                     "confirm_spend",

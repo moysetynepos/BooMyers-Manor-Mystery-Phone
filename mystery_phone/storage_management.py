@@ -184,6 +184,7 @@ class StorageManager:
                                     or has_uncertain_item
                                     or (
                                         status == "failed"
+                                        and job.get("mode") == "execute"
                                         and job.get("stop_reason_code")
                                         in batch_producer.CONTINUABLE_STOP_REASON_CODES
                                     )

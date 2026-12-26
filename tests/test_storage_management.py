@@ -1315,6 +1315,46 @@ class StorageManagementTests(unittest.TestCase):
         for path, content in preserved.items():
             self.assertEqual(path.read_bytes(), content)
 
+    def test_dismiss_continuable_failed_execute_job_unlocks_its_cache(self):
+        job_id = "d" * 32
+        speech_key = "b" * 64
+        self._save_story_plan(
+            job_id,
+            "failed",
+            {
+                "speech_cache": {
+                    "opening\0turn": {
+                        "key_sha256": speech_key,
+                        "master_sha256": "c" * 64,
+                        "telephone_sha256": "e" * 64,
+                    },
+                },
+                "music_cache_by_cue": {},
+                "reusable": {},
+                "tts_models": {},
+                "script": {},
+                "music": [],
+            },
+            mode="execute",
+            stop_reason_code="provider_timeout",
+        )
+        cache_file = (
+            self.producer.speech_cache_root / f"{speech_key}.master.wav"
+        )
+        cache_file.write_bytes(b"recoverable paid cache")
+
+        result = self.manager.dismiss_job("story", job_id)
+
+        self.assertEqual(result["status"], "dismissed")
+        self.assertEqual(result["breakdown"]["protected_jobs"], [])
+        self.assertEqual(
+            result["breakdown"]["cleanup_actions"]["finished_caches"][
+                "reclaimable_bytes"
+            ],
+            cache_file.stat().st_size,
+        )
+        self.assertTrue(cache_file.exists())
+
     def test_dismiss_refuses_a_job_with_a_live_worker(self):
         job_id = "7" * 32
         self._save_job(job_id, "paused", kind="phrase")

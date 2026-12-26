@@ -367,6 +367,35 @@ class BatchProducerTests(unittest.TestCase):
             "Packaging finished story...",
             progress({"status": "running", "stage": "packaging"}),
         )
+        for job, expected in (
+            (
+                {"status": "completed", "stage": "complete"},
+                "Step 3 of 3: Mixing finished scenes & packaging · Story package complete",
+            ),
+            (
+                {"status": "paused", "stage": "rate_limited"},
+                "Production is safely paused between items.",
+            ),
+            (
+                {"status": "billing_uncertain", "stage": "provider_synthesis"},
+                "Production stopped; review the reason below.",
+            ),
+            (
+                {"status": "cancelled", "stage": "mixing"},
+                "Production cancelled; saved work was preserved.",
+            ),
+        ):
+            self.assertEqual(progress(job), expected)
+        for status in (
+            "running",
+            "completed",
+            "needs_review",
+            "cancelled",
+        ):
+            self.assertIsNone(batch_producer._job_failure_summary({
+                "status": status,
+                "stop_reason_title": "Stale pause reason",
+            }))
 
         timeout = BillingUncertainTimeoutError(
             "private timeout",
@@ -446,6 +475,18 @@ class BatchProducerTests(unittest.TestCase):
             )
         self.assertFalse(list(self.producer.music_cache_root.glob("*.wav")))
         self.assertFalse(list(self.producer.music_cache_root.glob("*.json")))
+
+    def test_lyria_three_accepts_a_realistic_long_clip(self):
+        frames = round(32.8 * audio_mixer.MASTER_SAMPLE_RATE)
+        stream = io.BytesIO()
+        with wave.open(stream, "wb") as target:
+            target.setnchannels(1)
+            target.setsampwidth(2)
+            target.setframerate(audio_mixer.MASTER_SAMPLE_RATE)
+            target.writeframes(struct.pack("<h", 1200) * frames)
+        self.assertTrue(
+            self.producer._valid_cached_music_wav(stream.getvalue(), 30)
+        )
 
     def test_provider_pre_send_classification_and_response_socket_cleanup(self):
         import socket
@@ -679,6 +720,14 @@ class BatchProducerTests(unittest.TestCase):
             (ConnectionResetError("private socket reset"), "connection_lost"),
             (ssl.SSLError("private TLS response failure"), "connection_lost"),
             (TimeoutError("private read timeout"), "billing_uncertain_timeout"),
+            (
+                http.client.BadStatusLine("private malformed status"),
+                "connection_lost",
+            ),
+            (
+                urllib.error.URLError(TimeoutError("private wrapped timeout")),
+                "billing_uncertain_timeout",
+            ),
         ):
             response = DroppedResponse(failure)
 
@@ -905,6 +954,54 @@ class BatchProducerTests(unittest.TestCase):
             verification["billing_acknowledgement"],
         )
 
+    def test_continue_verification_uses_music_cache_map_fallback(self):
+        content_hash = "f" * 64
+        descriptor = {
+            "script": {},
+            "music": [{
+                "model": "lyria-3-clip-preview",
+                "prompt": "A prepared instrumental cue.",
+                "duration_seconds": 30,
+            }],
+            "music_cache_by_cue": {
+                "0": {
+                    "key_sha256": "e" * 64,
+                    "content_sha256": content_hash,
+                },
+            },
+            "adventure": {"metadata": {"theme_id": "theme-1"}},
+            "events": [],
+            "production": {},
+        }
+        job = {
+            "job_id": "f" * 32,
+            "plan_hash": "d" * 64,
+            "mode": "execute",
+            "status": "billing_uncertain",
+        }
+        cached_music = {
+            "audio": _test_wav(),
+            "content_sha256": content_hash,
+        }
+        with patch.object(
+            self.producer,
+            "_read_music_cache",
+            return_value=cached_music,
+        ) as read_music:
+            summary = self.producer._job_work_summary(job, descriptor)
+            verification = self.producer._scratch_continue_verification(
+                job,
+                descriptor,
+            )
+        self.assertEqual(summary["cached_items"], 1)
+        self.assertEqual(verification["verified_clips"], 1)
+        self.assertEqual(verification["remaining_requests"], 0)
+        self.assertTrue(any(
+            call.args[0] == "e" * 64
+            and call.kwargs.get("expected_content_sha256") == content_hash
+            for call in read_music.call_args_list
+        ))
+
     def test_continue_locks_batching_checks_budget_and_requeues_verified_plan(self):
         plan = self.producer.create_plan(self.adventure)
         descriptor = self.producer._load_plan(plan["plan_hash"])
@@ -955,6 +1052,10 @@ class BatchProducerTests(unittest.TestCase):
             verification["minimum_request_limit"],
             verification["already_sent"] + verification["remaining_requests"],
         )
+        self.assertEqual(
+            verification["maximum_request_limit"],
+            batch_producer.MAX_PROVIDER_REQUESTS,
+        )
         with self.assertRaises(BatchProductionError) as raised:
             self.producer.continue_job(
                 job_id,
@@ -979,6 +1080,36 @@ class BatchProducerTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, "worker_busy")
         finally:
             self.producer._worker = None
+
+        class FailingWorker:
+            def __init__(self, **_kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError("thread start failed")
+
+            def is_alive(self):
+                return False
+
+        with patch(
+            "mystery_phone.batch_producer.threading.Thread",
+            FailingWorker,
+        ):
+            with self.assertRaises(BatchProductionError) as raised:
+                self.producer.continue_job(
+                    job_id,
+                    verification_token=verification["verification_token"],
+                    confirm_continue=True,
+                    confirm_spend=True,
+                    approved_plan_hash=plan["plan_hash"],
+                    hard_request_limit=verification["minimum_request_limit"],
+                )
+        self.assertEqual(raised.exception.code, "continue_start_failed")
+        restored = self.producer._load_job(job_id)
+        self.assertEqual(restored["status"], "billing_uncertain")
+        self.assertTrue(restored["billing_may_have_occurred"])
+        self.assertTrue(_WORKER_GUARD.acquire(blocking=False))
+        _WORKER_GUARD.release()
 
         class DeferredWorker:
             def __init__(self, **kwargs):
@@ -1028,6 +1159,254 @@ class BatchProducerTests(unittest.TestCase):
             self.producer._worker = None
             if _WORKER_GUARD.locked():
                 _WORKER_GUARD.release()
+
+    def test_continue_runs_two_speaker_plan_through_mixing_and_import(self):
+        adventure, production = self._two_speaker_source_and_turns([
+            {"speaker": "mara_vale", "text": "The lamps are lit."},
+            {
+                "speaker": "second_detective",
+                "text": "Then the room is occupied.",
+            },
+        ])
+        plan = self.producer.create_plan(adventure, production)
+        descriptor = self.producer._load_plan(plan["plan_hash"])
+        job_id = "b" * 32
+        self.producer.options["batch_audio_execution_enabled"] = True
+        self.producer._save_job({
+            "job_id": job_id,
+            "plan_hash": plan["plan_hash"],
+            "mode": "execute",
+            "status": "billing_uncertain",
+            "stage": "billing_uncertain",
+            "combine_two_speaker_scenes": descriptor.get(
+                "combine_two_speaker_scenes",
+                descriptor.get("production", {}).get(
+                    "combine_two_speaker_scenes",
+                    False,
+                ),
+            ),
+            "requests_counted": 0,
+            "requests_started": 0,
+            "hard_request_limit": plan["request_count"],
+            "stop_reason_code": "provider_timeout",
+            "billing_may_have_occurred": True,
+            "rate_limited_models": {"gemini-3.8-flash-tts": {"status": "rate_limited"}},
+            "tts_model_status": {"gemini-3.8-flash-tts": {"status": "rate_limited"}},
+            "items": {},
+            "paths": {},
+            "failures": [],
+        })
+        verification = self.producer.verify_continue_job(job_id)
+        provider = GeminiAudioProvider()
+        speech_audio = _test_speech_pcm()
+        group_calls = []
+
+        def synthesize_group(turns, voice_map, model):
+            group_calls.append((turns, voice_map, model))
+            return speech_audio
+
+        self.producer.execute_provider_factory = lambda: provider
+        with (
+            patch.object(
+                provider,
+                "synthesize_speech",
+                return_value=speech_audio,
+            ),
+            patch.object(
+                provider,
+                "synthesize_multi_speaker_speech",
+                side_effect=synthesize_group,
+            ),
+            patch.object(provider, "generate_music", return_value=_test_wav()),
+            patch.object(self.producer, "tts_request_interval_seconds", 0),
+        ):
+            continued = self.producer.continue_job(
+                job_id,
+                verification_token=verification["verification_token"],
+                confirm_continue=True,
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=verification["minimum_request_limit"],
+            )
+            completed = self._wait(continued["job_id"])
+
+        self.assertIn(
+            completed["status"],
+            {"completed", "needs_review"},
+            (
+                f"Failures: {completed.get('failures')!r}\n"
+                f"Report: {(self.producer.get_report(job_id) or b'').decode('utf-8')}"
+            ),
+        )
+        self.assertTrue(completed["package_available"])
+        self.assertTrue(self.producer.get_package(job_id).startswith(b"PK"))
+        self.assertGreaterEqual(len(group_calls), 1)
+        self.assertEqual(
+            completed["requests_started"],
+            verification["remaining_requests"],
+        )
+        self.assertEqual(
+            completed["requests_counted"],
+            verification["remaining_requests"],
+        )
+        self.assertEqual(
+            completed["story_pieces_ready"],
+            completed["story_pieces_total"],
+        )
+        self.assertEqual(
+            completed["progress_message"],
+            "Step 3 of 3: Mixing finished scenes & packaging · Story package complete",
+        )
+
+    def test_continue_regenerates_deleted_shared_group_cache_once(self):
+        turns = [
+            {"speaker": "mara_vale", "text": "The north gate is open."},
+            {"speaker": "second_detective", "text": "Then the road is clear."},
+            {"speaker": "mara_vale", "text": "Only until the bells ring."},
+            {"speaker": "second_detective", "text": "We should move now."},
+        ]
+        adventure, production = self._two_speaker_source_and_turns(turns)
+        production["audio_script"]["events"]["replay:1"] = copy.deepcopy(
+            turns
+        )
+        initial_plan = self.producer.create_plan(adventure, production)
+        initial_descriptor = self.producer._load_plan(initial_plan["plan_hash"])
+        speech_audio = _pcm_to_wav(_test_speech_pcm())
+        grouped_turns = set()
+        for event_id, groups in initial_descriptor["multi_speaker_groups"].items():
+            for group in groups:
+                self.producer._write_speech_cache(
+                    group["cache_key_sha256"],
+                    speech_audio,
+                    {"mode": "execute"},
+                )
+                grouped_turns.update(
+                    (event_id, turn_index)
+                    for turn_index in group["turn_indices"]
+                )
+        for event_id, script_turns in initial_descriptor["script"].items():
+            for turn_index, turn in enumerate(script_turns):
+                if (
+                    turn.get("type") == "sfx"
+                    or (event_id, turn_index) in grouped_turns
+                ):
+                    continue
+                cache_key = self.producer._speech_cache_key(
+                    turn,
+                    initial_descriptor["tts_models"][
+                        f"{event_id}\0{turn_index}"
+                    ],
+                )
+                self.producer._write_speech_cache(
+                    cache_key,
+                    speech_audio,
+                    {"mode": "execute"},
+                )
+        plan = self.producer.create_plan(adventure, production)
+        descriptor = self.producer._load_plan(plan["plan_hash"])
+        stage_group = descriptor["multi_speaker_groups"]["stage:1"][0]
+        replay_group = descriptor["multi_speaker_groups"]["replay:1"][0]
+        self.assertIsInstance(stage_group.get("speech_cache"), dict)
+        self.assertTrue(replay_group["in_plan_cache_hit"])
+        self.assertEqual(
+            stage_group["cache_key_sha256"],
+            replay_group["cache_key_sha256"],
+        )
+        self.assertEqual(plan["request_count"], 0)
+        cache_key = stage_group["cache_key_sha256"]
+        old_cache_hashes = {
+            stage_group["speech_cache"]["master_sha256"],
+            stage_group["speech_cache"]["telephone_sha256"],
+        }
+        for suffix in (".json", ".master.wav", ".telephone.wav"):
+            (self.producer.speech_cache_root / f"{cache_key}{suffix}").unlink()
+
+        job_id = "a" * 32
+        self.producer._save_job({
+            "job_id": job_id,
+            "plan_hash": plan["plan_hash"],
+            "mode": "execute",
+            "status": "billing_uncertain",
+            "stage": "billing_uncertain",
+            "combine_two_speaker_scenes": True,
+            "requests_counted": initial_plan["request_count"],
+            "requests_started": initial_plan["request_count"],
+            "hard_request_limit": initial_plan["request_count"],
+            "stop_reason_code": "provider_timeout",
+            "billing_may_have_occurred": True,
+            "interrupted_item_key_sha256": _sha256(
+                b"speech-batch:stage:1:0-3"
+            ),
+            "warning_codes": [],
+            "items": {},
+            "paths": {},
+            "failures": [],
+        })
+        verification = self.producer.verify_continue_job(job_id)
+        self.assertEqual(
+            verification["verified_clips"],
+            self.producer._item_count(descriptor) - 8,
+        )
+        self.assertEqual(verification["remaining_requests"], 1)
+        self.assertFalse(verification["interrupted_item_verified"])
+        self.producer.options["batch_audio_execution_enabled"] = True
+        second_provider = GeminiAudioProvider()
+        second_group_calls = []
+        regenerated_speech = _test_speech_pcm(1.4)
+        self.producer.execute_provider_factory = lambda: second_provider
+
+        with (
+            patch.object(
+                second_provider,
+                "synthesize_speech",
+                return_value=regenerated_speech,
+            ),
+            patch.object(
+                second_provider,
+                "synthesize_multi_speaker_speech",
+                side_effect=lambda *args: (
+                    second_group_calls.append(args) or regenerated_speech
+                ),
+            ),
+            patch.object(second_provider, "generate_music", return_value=_test_wav()),
+            patch.object(self.producer, "tts_request_interval_seconds", 0),
+        ):
+            continued = self.producer.continue_job(
+                job_id,
+                verification_token=verification["verification_token"],
+                confirm_continue=True,
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=verification["minimum_request_limit"],
+            )
+            completed = self._wait(continued["job_id"])
+
+        self.assertIn(
+            completed["status"],
+            {"completed", "needs_review"},
+            (
+                f"Failures: {completed.get('failures')!r}\n"
+                f"Report: {(self.producer.get_report(job_id) or b'').decode('utf-8')}"
+            ),
+        )
+        self.assertEqual(len(second_group_calls), 1)
+        self.assertTrue(completed["package_available"])
+        self.assertEqual(
+            completed["requests_counted"],
+            initial_plan["request_count"] + 1,
+        )
+        self.assertEqual(
+            completed["requests_started"],
+            initial_plan["request_count"] + 1,
+        )
+        refreshed_cache = self.producer._read_speech_cache(cache_key)
+        self.assertIsNotNone(refreshed_cache)
+        self.assertNotIn(refreshed_cache["master_sha256"], old_cache_hashes)
+        self.assertNotIn(refreshed_cache["telephone_sha256"], old_cache_hashes)
+        self.assertEqual(
+            completed["story_pieces_ready"],
+            completed["story_pieces_total"],
+        )
 
     def test_response_writes_close_cleanly_when_a_client_disconnects(self):
         class DisconnectedWriter:
@@ -2602,6 +2981,12 @@ class BatchProducerTests(unittest.TestCase):
         self.assertIn("HTTP 429", status["failure_summary"])
         self.assertEqual(status["failure_summary"], status["last_error_message"])
         self.assertNotIn("2846", json.dumps(status))
+        legacy_status = self.producer._public_job(
+            {key: value for key, value in job.items() if key != "completed_item_keys"},
+            descriptor,
+        )
+        self.assertEqual(legacy_status["story_pieces_ready"], 1)
+        self.assertEqual(legacy_status["story_pieces_remaining"], 2)
         fallback_descriptor = json.loads(json.dumps(descriptor))
         fallback_descriptor["adventure"]["metadata"].pop("title", None)
         job_with_title = {**job, "title": "Saved Job Title"}
@@ -5914,8 +6299,19 @@ class BatchProducerTests(unittest.TestCase):
                 approved_plan_hash=plan["plan_hash"],
                 hard_request_limit=plan["request_count"],
             )
+            self.assertIsNone(resumed["failure_summary"])
             completed = self._wait(resumed["job_id"])
+        self.assertIsNone(completed["failure_summary"])
+        descriptor = self.producer._load_plan(plan["plan_hash"])
+        self.producer._write_report(
+            {
+                **self.producer._load_job(resumed["job_id"]),
+                "stop_reason_title": "Stale rate-limit reason",
+            },
+            descriptor,
+        )
         report = self.producer.get_report(resumed["job_id"])
+        self.assertNotIn(b"Why production stopped:", report)
         self.assertIn(
             completed["status"],
             {"completed", "needs_review"},
@@ -7755,6 +8151,10 @@ class BatchProducerTests(unittest.TestCase):
                 plan["request_count"],
             )
             self.assertTrue(verification["billing_may_have_occurred"])
+            self.assertEqual(
+                verification["maximum_request_limit"],
+                batch_producer.MAX_PROVIDER_REQUESTS,
+            )
             continue_body = {
                 "verification_token": verification["verification_token"],
                 "confirm_continue": True,
@@ -7762,6 +8162,20 @@ class BatchProducerTests(unittest.TestCase):
                 "approved_plan_hash": plan["plan_hash"],
                 "hard_request_limit": verification["minimum_request_limit"],
             }
+            stale_body = {
+                **continue_body,
+                "verification_token": "0" * 64,
+            }
+            status, body = request(
+                f"api/batch-production/jobs/{timeout_job_id}/continue",
+                "POST",
+                json.dumps(stale_body).encode("utf-8"),
+            )
+            self.assertEqual(status, 409)
+            self.assertEqual(
+                json.loads(body)["code"],
+                "continue_verification_stale",
+            )
             producer._worker = SimpleNamespace(is_alive=lambda: True)
             status, body = request(
                 f"api/batch-production/jobs/{timeout_job_id}/continue",

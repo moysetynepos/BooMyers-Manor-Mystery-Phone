@@ -213,8 +213,11 @@ class AudioProviderClient:
 
     def _record_provider_error(self, error):
         if (
-            error.code == "rate_limited"
-            and error.status_code == 429
+            (
+                error.code == "rate_limited"
+                and error.status_code == 429
+                or error.code == "provider_connection_failed"
+            )
             and not error.billing_uncertain
         ):
             with self._lock:
