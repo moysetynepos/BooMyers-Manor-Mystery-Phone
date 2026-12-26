@@ -8,7 +8,7 @@ import io
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
@@ -1749,6 +1749,9 @@ class BatchProducer:
         self.audition_reports_root = (
             self.root / "test-results" / "operator-auditions"
         )
+        self.ambience_repair_reports_root = (
+            self.root / "test-results" / "ambience-repairs"
+        )
         self.phrase_plans_root = self.batch_root / "phrase-plans"
         self.phrase_jobs_root = self.batch_root / "phrase-jobs"
         self.phrase_reports_root = self.root / "test-results" / "voice-phrases"
@@ -1767,6 +1770,7 @@ class BatchProducer:
             self.plans_root,
             self.auditions_root,
             self.audition_reports_root,
+            self.ambience_repair_reports_root,
             self.phrase_plans_root,
             self.phrase_jobs_root,
             self.phrase_reports_root,
@@ -2744,7 +2748,10 @@ class BatchProducer:
                 or not isinstance(duck_db, (int, float))
                 or not math.isfinite(duck_db)
                 or not -24 <= duck_db <= 0
-                or overlap_behavior not in audio_library.SPEECH_OVERLAP_BEHAVIORS
+                or (
+                    overlap_behavior not in audio_library.SPEECH_OVERLAP_BEHAVIORS
+                    and not (loop is True and overlap_behavior == "avoid_speech")
+                )
                 or isinstance(duration_seconds, bool)
                 or (
                     duration_seconds is not None
@@ -3171,6 +3178,13 @@ class BatchProducer:
                 ]
                 if isinstance(event_id, str)
             }
+            timed_sfx_events.update(
+                cue.get("event_id")
+                for cue in production.get("sfx_cues", [])
+                if isinstance(cue, dict)
+                and cue.get("loop") is not True
+                and isinstance(cue.get("event_id"), str)
+            )
             seen_multi_speaker_keys = set()
             for event_id, turns in sorted(
                 scripts.items(),
@@ -3346,6 +3360,38 @@ class BatchProducer:
                     index = candidate_indices[-1] + 1
                 if event_groups:
                     multi_speaker_groups[event_id] = event_groups
+        grouped_turn_keys = {
+            f"{event_id}\0{turn_index}"
+            for event_id, groups in multi_speaker_groups.items()
+            for group in groups
+            for turn_index in group["turn_indices"]
+        }
+        seen_single_speech_keys = set()
+        for event_id in sorted(
+            scripts,
+            key=lambda value: (value.startswith("replay:"), value),
+        ):
+            turns = scripts[event_id]
+            for turn_index, turn in enumerate(turns):
+                turn_key = f"{event_id}\0{turn_index}"
+                if (
+                    turn.get("type") == "sfx"
+                    or turn_key in grouped_turn_keys
+                    or reusable_by_turn.get(turn_key)
+                ):
+                    continue
+                model = tts_models_by_turn[turn_key]
+                cache_key = self._speech_cache_key(turn, model)
+                if turn_key in speech_cache_by_turn:
+                    seen_single_speech_keys.add(cache_key)
+                    continue
+                if cache_key in seen_single_speech_keys:
+                    speech_cache_by_turn[turn_key] = {
+                        "key_sha256": cache_key,
+                        "in_plan_cache_hit": True,
+                    }
+                else:
+                    seen_single_speech_keys.add(cache_key)
         music_cost = sum(
             audio_collections.LYRIA_MODEL_PRICES_USD[model] * counts[model]["billable"]
             for model in LYRIA_MODELS
@@ -7527,6 +7573,17 @@ class BatchProducer:
                         revision=reusable_revisions.get(turn_key),
                     ) is not None
                 cached_speech = speech_cache.get(turn_key)
+                if (
+                    isinstance(cached_speech, dict)
+                    and cached_speech.get("in_plan_cache_hit") is True
+                ):
+                    cached_audio = self._read_speech_cache(
+                        cached_speech.get("key_sha256"),
+                        include_audio=False,
+                    )
+                    if cached_audio is not None:
+                        cached_items += 1
+                    continue
                 if not locally_available and isinstance(cached_speech, dict):
                     locally_available = self._read_speech_cache(
                         cached_speech.get("key_sha256"),
@@ -8763,6 +8820,859 @@ class BatchProducer:
         ):
             return None
 
+    def _write_ambience_repair_report(self, report):
+        stem = report["operation_id"]
+        path = self.ambience_repair_reports_root / f"{stem}.json"
+        text_path = self.ambience_repair_reports_root / f"{stem}.txt"
+        try:
+            _atomic_write(path, _canonical_json(report))
+            lines = [
+                (
+                    "Outcome: PREVIEW READY"
+                    if report.get("status") == "preview_ready"
+                    else "Outcome: SUCCESS"
+                    if report.get("status") == "completed"
+                    else "Outcome: FAILED"
+                ),
+                f"Operation: {report.get('operation', 'unknown')}",
+                (
+                    "Installed adventure: "
+                    f"{report.get('adventure_id', 'unknown')}@"
+                    f"{report.get('revision', 'unknown')}"
+                ),
+                f"Provider API calls: {report.get('provider_calls', 0)}",
+                (
+                    "Estimated cost: £"
+                    f"{report.get('estimated_cost_gbp', 0.0):.2f}"
+                ),
+                (
+                    "Master files required: "
+                    f"{report.get('master_files_required', 0)}"
+                ),
+                "",
+                "Events:",
+            ]
+            events = report.get("events", [])
+            if isinstance(events, list):
+                for event in events:
+                    if not isinstance(event, dict):
+                        continue
+                    line = f"- {event.get('event_id', 'unknown event')}"
+                    if isinstance(event.get("file"), str):
+                        line += f" ({event['file']})"
+                    if isinstance(event.get("duration_seconds"), (int, float)):
+                        line += f": {event['duration_seconds']} seconds"
+                    lines.append(line)
+                    cues = event.get("cues", [])
+                    if isinstance(cues, list):
+                        for cue in cues:
+                            if not isinstance(cue, dict):
+                                continue
+                            lines.append(
+                                "  - "
+                                f"{cue.get('asset_id', 'unknown asset')} "
+                                f"revision {cue.get('revision', 'unknown')}, "
+                                f"gain {cue.get('gain_db', 'unknown')} dB"
+                            )
+                    quality = event.get("quality")
+                    if isinstance(quality, dict):
+                        lines.append(
+                            "  - Telephone quality: "
+                            f"peak {quality.get('peak_dbfs', 'unknown')} dBFS, "
+                            f"RMS {quality.get('rms_dbfs', 'unknown')} dBFS, "
+                            "clipped fraction "
+                            f"{quality.get('clipped_fraction', 'unknown')}"
+                        )
+            failure = report.get("failure")
+            if isinstance(failure, dict):
+                lines.extend([
+                    "",
+                    "Failure:",
+                    f"- Code: {failure.get('code', 'unknown')}",
+                    f"- Stage: {failure.get('stage', 'unknown')}",
+                    f"- What happened: {failure.get('message', 'unknown')}",
+                ])
+                details = failure.get("details")
+                if isinstance(details, dict):
+                    for key, value in details.items():
+                        if isinstance(value, (str, int, float, bool)):
+                            lines.append(
+                                f"- {key.replace('_', ' ').title()}: {value}"
+                            )
+                lines.append(
+                    f"- Next action: {failure.get('next_action', 'Review the report.')}"
+                )
+            _atomic_write(
+                text_path,
+                ("\n".join(lines) + "\n").encode("utf-8"),
+            )
+            return text_path.name
+        except OSError as error:
+            LOGGER.exception(
+                "Ambience repair report save failed operation=%s error_type=%s.",
+                stem,
+                type(error).__name__,
+            )
+            return None
+
+    @staticmethod
+    def _ambience_repair_error_report(
+        operation_id,
+        operation,
+        adventure_id,
+        revision,
+        error,
+    ):
+        details = (
+            error.details if isinstance(error, BatchProductionError) else {}
+        )
+        return {
+            "schema_version": 1,
+            "operation_id": operation_id,
+            "operation": operation,
+            "status": "failed",
+            "adventure_id": adventure_id,
+            "revision": revision,
+            "failure": {
+                "code": (
+                    error.code if isinstance(error, BatchProductionError)
+                    else "ambience_repair_failed"
+                ),
+                "stage": (
+                    error.stage if isinstance(error, BatchProductionError)
+                    else "ambience_repair"
+                ),
+                "message": str(error)[:500],
+                "exception_type": type(error).__name__,
+                "details": details,
+                "next_action": (
+                    error.next_action
+                    if isinstance(error, BatchProductionError)
+                    else "Download the report and retry after confirming the installed adventure and Sound Archive are healthy."
+                ),
+            },
+            "provider_calls": 0,
+            "estimated_cost_gbp": 0.0,
+        }
+
+    def _prepare_installed_ambience_repair(
+        self,
+        adventure_id,
+        revision,
+        production,
+        *,
+        confirmed_unmixed,
+    ):
+        if (
+            self.store is None
+            or not isinstance(adventure_id, str)
+            or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,63}", adventure_id)
+            or type(revision) is not int
+            or revision < 1
+            or not isinstance(production, dict)
+            or type(confirmed_unmixed) is not bool
+        ):
+            raise BatchProductionError(
+                "ambience_repair_request_invalid",
+                "Choose an installed adventure revision and provide its production JSON object.",
+                stage="ambience_repair_preview",
+            )
+        cues = production.get("sfx_cues")
+        if not isinstance(cues, list) or not cues or len(cues) > MAX_SFX_CUES:
+            raise BatchProductionError(
+                "ambience_repair_cues_invalid",
+                "Production JSON must contain one or more bounded sfx_cues.",
+                stage="ambience_repair_preview",
+            )
+        registry = self.store._read_registry()
+        record = registry.get("adventures", {}).get(adventure_id)
+        revision_info = (
+            record.get("revisions", {}).get(str(revision))
+            if isinstance(record, dict)
+            else None
+        )
+        if (
+            not isinstance(revision_info, dict)
+            or revision_info.get("validation_status") != "ready"
+            or revision_info.get("publication_status") != "published"
+        ):
+            raise BatchProductionError(
+                "ambience_repair_adventure_unavailable",
+                "The selected installed adventure revision does not exist as a published, validated package.",
+                stage="ambience_repair_preview",
+            )
+        try:
+            self.store._verify_installed_files(
+                self.store._revision_directory(adventure_id, revision),
+                revision_info["file_hashes"],
+                adventure_id,
+                revision,
+            )
+            revision_root, manifest, adventure = (
+                self.store._read_installed_adventure(
+                    adventure_id,
+                    revision,
+                    revision_info,
+                )
+            )
+        except prepared_adventures.PreparedAdventureError as error:
+            raise BatchProductionError(
+                error.code,
+                str(error),
+                stage=error.stage or "ambience_repair_preview",
+                details={
+                    key: value
+                    for key, value in {
+                        "field": error.field,
+                        "affected_file": error.affected_file,
+                        "expected": error.expected,
+                        "actual": error.actual,
+                    }.items()
+                    if value is not None
+                },
+                next_action=error.next_action,
+            ) from error
+        manifest_path = revision_root / "manifest.json"
+        manifest_bytes = manifest_path.read_bytes()
+        manifest_sha256 = _sha256(manifest_bytes)
+        if (
+            revision_info.get("installed_manifest_sha256")
+            != manifest_sha256
+        ):
+            raise BatchProductionError(
+                "ambience_repair_manifest_mismatch",
+                "The installed manifest does not match the registry revision pin.",
+                stage="ambience_repair_preview",
+                details={
+                    "expected": revision_info.get("installed_manifest_sha256"),
+                    "actual": manifest_sha256,
+                },
+                next_action="Restore the installed adventure from a verified package backup before repairing it.",
+            )
+        playback_events = adventure.get("playback_events")
+        if not isinstance(playback_events, dict):
+            raise BatchProductionError(
+                "ambience_repair_events_invalid",
+                "The installed adventure has no validated playback-event map.",
+                stage="ambience_repair_preview",
+            )
+        prepared_cues = {}
+        cue_snapshots = {}
+        for index, cue in enumerate(cues):
+            if not isinstance(cue, dict):
+                raise BatchProductionError(
+                    "ambience_repair_cue_invalid",
+                    f"Sound Archive cue {index + 1} is not an object.",
+                    stage="ambience_repair_preview",
+                )
+            event_id = cue.get("event_id")
+            asset_id = cue.get("asset_id")
+            asset_revision = cue.get("revision")
+            loop = cue.get("loop", False)
+            start_seconds = cue.get("start_seconds", 0.0)
+            duration_seconds = cue.get("duration_seconds")
+            gain_db = cue.get("gain_db", -10.0)
+            if (
+                not isinstance(event_id, str)
+                or event_id not in playback_events
+                or not isinstance(asset_id, str)
+                or not audio_library.ASSET_ID_PATTERN.fullmatch(asset_id)
+                or type(asset_revision) is not int
+                or asset_revision < 1
+                or type(loop) is not bool
+                or isinstance(start_seconds, bool)
+                or not isinstance(start_seconds, (int, float))
+                or not math.isfinite(start_seconds)
+                or start_seconds < 0
+                or isinstance(duration_seconds, bool)
+                or (
+                    duration_seconds is not None
+                    and (
+                        not isinstance(duration_seconds, (int, float))
+                        or not math.isfinite(duration_seconds)
+                        or not 0.01 <= duration_seconds <= 30
+                    )
+                )
+                or isinstance(gain_db, bool)
+                or not isinstance(gain_db, (int, float))
+                or not math.isfinite(gain_db)
+                or not -60 <= gain_db <= 24
+            ):
+                raise BatchProductionError(
+                    "ambience_repair_cue_invalid",
+                    f"Sound Archive cue {index + 1} has an invalid event, revision, timing, loop flag, or gain.",
+                    stage="ambience_repair_preview",
+                )
+            asset = self.library.get_asset(asset_id)
+            asset_revision_record = (
+                self.library._revision_for(asset, asset_revision)
+                if isinstance(asset, dict)
+                else None
+            )
+            selected_asset = (
+                {
+                    **asset,
+                    **asset_revision_record,
+                    "revision": asset_revision,
+                }
+                if isinstance(asset, dict)
+                and isinstance(asset_revision_record, dict)
+                else None
+            )
+            health = (
+                self.library.recording_file_health(selected_asset)
+                if selected_asset is not None
+                else {"status": "missing"}
+            )
+            technical = (
+                asset_revision_record.get("technical_metadata")
+                if isinstance(asset_revision_record, dict)
+                else None
+            )
+            if (
+                not isinstance(asset, dict)
+                or asset.get("enabled") is not True
+                or not isinstance(technical, dict)
+                or technical.get("validation_status") != "valid"
+                or technical.get("telephone_conversion_status") != "valid"
+                or health.get("status") != "available"
+                or not self.library.is_revision_available(
+                    asset_id,
+                    asset_revision,
+                )
+            ):
+                raise BatchProductionError(
+                    "ambience_repair_asset_unavailable",
+                    f"Sound Archive asset {asset_id} revision {asset_revision} is not enabled, valid, and locally available.",
+                    stage="ambience_repair_asset_validation",
+                    details={
+                        "asset_id": asset_id,
+                        "revision": asset_revision,
+                        "health": health.get("status"),
+                        "validation_status": (
+                            technical.get("validation_status")
+                            if isinstance(technical, dict)
+                            else None
+                        ),
+                    },
+                    next_action="Open The Sound Archive, repair or enable this exact revision, and run the dry-run preview again.",
+                )
+            resolved = _safe_asset_audio(
+                self.library,
+                asset_id,
+                record.get("theme_id", ""),
+                revision=asset_revision,
+            )
+            if not resolved:
+                raise BatchProductionError(
+                    "ambience_repair_asset_unavailable",
+                    f"Sound Archive asset {asset_id} revision {asset_revision} could not be read.",
+                    stage="ambience_repair_asset_validation",
+                    details={
+                        "asset_id": asset_id,
+                        "revision": asset_revision,
+                    },
+                    next_action="Open The Sound Archive and verify that both local recording files are available.",
+                )
+            audio = resolved["audio"]
+            normalized_cue = {
+                "audio": audio,
+                "asset_id": asset_id,
+                "revision": asset_revision,
+                "event_id": event_id,
+                "loop": loop,
+                "start_seconds": float(start_seconds),
+                "duration_seconds": (
+                    float(duration_seconds)
+                    if duration_seconds is not None
+                    else None
+                ),
+                "gain_db": float(gain_db),
+                "speech_overlap_behavior": cue.get(
+                    "speech_overlap_behavior"
+                ),
+            }
+            cue_snapshot = {
+                "asset_id": asset_id,
+                "revision": asset_revision,
+                "event_id": event_id,
+                "loop": loop,
+                "start_seconds": normalized_cue["start_seconds"],
+                "duration_seconds": normalized_cue["duration_seconds"],
+                "gain_db": normalized_cue["gain_db"],
+                "audio_sha256": _sha256(audio),
+            }
+            cue_snapshots.setdefault(event_id, []).append(cue_snapshot)
+            if loop:
+                if normalized_cue["speech_overlap_behavior"] == "avoid_speech":
+                    raise BatchProductionError(
+                        "ambience_repair_speech_boundaries_unavailable",
+                        f"Event {event_id} requests speech-avoiding ambience, but installed WAVs do not retain dialogue boundaries.",
+                        stage="ambience_repair_preview",
+                        details={"event_id": event_id},
+                        next_action="Use an under-dialogue ambience cue or restore authored dialogue boundaries before repair.",
+                    )
+                prepared_cues.setdefault(event_id, []).append(normalized_cue)
+        if not prepared_cues:
+            raise BatchProductionError(
+                "ambience_repair_no_looping_cues",
+                "No looping Sound Archive ambience cues target this installed adventure.",
+                stage="ambience_repair_preview",
+            )
+        markers = manifest.get("ambience_repairs", {})
+        review_report = {}
+        report_name = "sources/production-review-report.json"
+        if report_name in revision_info["file_hashes"]:
+            try:
+                review_bytes = (
+                    revision_root.joinpath(*PurePosixPath(report_name).parts)
+                    .read_bytes()
+                )
+                if _sha256(review_bytes) != revision_info["file_hashes"][report_name]:
+                    raise ValueError("the installed review report hash did not match")
+                review_report = json.loads(review_bytes.decode("utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                raise BatchProductionError(
+                    "ambience_repair_review_report_invalid",
+                    "The installed production review report could not be safely checked for prior ambience mixing.",
+                    stage="ambience_repair_preview",
+                    next_action="Restore the verified installed package or review its production report before repairing audio.",
+                ) from None
+        mixed_cues = review_report.get("mixed_cues", {})
+        event_previews = []
+        event_updates = {}
+        for event_id, event_cues in sorted(prepared_cues.items()):
+            event = playback_events[event_id]
+            filename = prepared_adventures._safe_package_path(
+                event.get("file")
+            )
+            if (
+                not filename
+                or filename not in revision_info["file_hashes"]
+                or filename in {"manifest.json", "adventure.json"}
+            ):
+                raise BatchProductionError(
+                    "ambience_repair_event_invalid",
+                    f"Installed event {event_id} does not reference a verified local WAV.",
+                    stage="ambience_repair_preview",
+                )
+            path = revision_root.joinpath(
+                *prepared_adventures.PurePosixPath(filename).parts
+            )
+            content = path.read_bytes()
+            content_sha256 = _sha256(content)
+            if content_sha256 != revision_info["file_hashes"][filename]:
+                raise BatchProductionError(
+                    "ambience_repair_event_hash_mismatch",
+                    f"Installed event {event_id} no longer matches its registry hash.",
+                    stage="ambience_repair_preview",
+                    details={
+                        "event_id": event_id,
+                        "expected": revision_info["file_hashes"][filename],
+                        "actual": content_sha256,
+                    },
+                    next_action="Restore the exact installed revision before repairing its ambience.",
+                )
+            try:
+                telephone_samples = audio_mixer._read_telephone_wav(content)
+            except audio_mixer.AudioMixError as error:
+                raise BatchProductionError(
+                    "ambience_repair_event_invalid",
+                    f"Installed event {event_id} is not a valid 8 kHz mono WAV.",
+                    stage="ambience_repair_preview",
+                    details={"event_id": event_id, "actual": str(error)},
+                ) from error
+            duration = len(telephone_samples) / 8000
+            for cue in event_cues:
+                start = round(cue["start_seconds"] * 8000)
+                if (
+                    start >= len(telephone_samples)
+                    or (
+                        cue["duration_seconds"] is not None
+                        and round(cue["duration_seconds"] * 8000) <= 0
+                    )
+                ):
+                    raise BatchProductionError(
+                        "ambience_repair_cue_out_of_range",
+                        f"Looping ambience for event {event_id} starts outside the installed recording.",
+                        stage="ambience_repair_preview",
+                        details={"event_id": event_id},
+                    )
+            marker = markers.get(event_id) if isinstance(markers, dict) else None
+            marker_mixed = isinstance(marker, dict)
+            if marker_mixed and (
+                marker.get("status") != "repaired"
+                or not isinstance(marker.get("output_sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", marker["output_sha256"])
+            ):
+                raise BatchProductionError(
+                    "ambience_repair_metadata_invalid",
+                    f"Installed repair metadata for event {event_id} is invalid.",
+                    stage="ambience_repair_preview",
+                )
+            marker_is_current = (
+                marker_mixed
+                and marker.get("output_sha256") == content_sha256
+            )
+            review_entries = (
+                mixed_cues.get(event_id, [])
+                if isinstance(mixed_cues, dict)
+                else []
+            )
+            review_mixed = isinstance(review_entries, list) and any(
+                isinstance(entry, dict)
+                and entry.get("kind") == "sound_effect"
+                and entry.get("status") == "mixed"
+                and entry.get("looped") is True
+                for entry in review_entries
+            )
+            if marker_is_current or (
+                (marker_mixed or review_mixed)
+                and not confirmed_unmixed
+            ):
+                raise BatchProductionError(
+                    "ambience_repair_double_layer_blocked",
+                    f"Event {event_id} already contains repaired or mixed looping ambience.",
+                    stage="ambience_repair_preview",
+                    details={
+                        "event_id": event_id,
+                        "marker_present": marker_mixed,
+                        "review_report_mixed": review_mixed,
+                        "current_matches_repair_output": marker_is_current,
+                    },
+                    next_action=(
+                        "Do not layer the event again. Restore a version with ambience explicitly removed, then confirm that in the preview."
+                    ),
+                )
+            if marker_mixed and not confirmed_unmixed:
+                raise BatchProductionError(
+                    "ambience_repair_unmix_confirmation_required",
+                    f"Event {event_id} was changed after an earlier repair; confirm it was explicitly unmixed before continuing.",
+                    stage="ambience_repair_preview",
+                    details={"event_id": event_id},
+                )
+            event_previews.append({
+                "event_id": event_id,
+                "file": filename,
+                "duration_seconds": round(duration, 3),
+                "input_sha256": content_sha256,
+                "cues": [
+                    {
+                        "asset_id": cue["asset_id"],
+                        "revision": cue["revision"],
+                        "start_seconds": cue["start_seconds"],
+                        "duration_seconds": cue["duration_seconds"],
+                        "gain_db": cue["gain_db"],
+                    }
+                    for cue in event_cues
+                ],
+            })
+            event_updates[event_id] = {
+                "path": filename,
+                "input_sha256": content_sha256,
+                "telephone_wav": content,
+                "cues": event_cues,
+            }
+        preview_data = {
+            "adventure_id": adventure_id,
+            "revision": revision,
+            "installed_manifest_sha256": manifest_sha256,
+            "confirmed_unmixed": confirmed_unmixed,
+            "events": event_previews,
+            "cue_assets": cue_snapshots,
+        }
+        preview_hash = _sha256(_canonical_json(preview_data))
+        public = {
+            "status": "preview",
+            "adventure_id": adventure_id,
+            "revision": revision,
+            "events": event_previews,
+            "preview_hash": preview_hash,
+            "provider_calls": 0,
+            "estimated_cost_gbp": 0.0,
+            "master_files_required": 0,
+            "dry_run": True,
+        }
+        return {
+            "public": public,
+            "preview_data": preview_data,
+            "manifest_sha256": manifest_sha256,
+            "event_updates": event_updates,
+        }
+
+    def preview_installed_ambience_repair(
+        self,
+        adventure_id,
+        revision,
+        production,
+        *,
+        confirmed_unmixed=False,
+    ):
+        operation_id = uuid.uuid4().hex
+        acquired = False
+        try:
+            if not _WORKER_GUARD.acquire(blocking=False):
+                raise BatchProductionError(
+                    "worker_busy",
+                    "Wait for all active production workers to finish before repairing installed ambience.",
+                    stage="ambience_repair_preview",
+                )
+            acquired = True
+            if self.store is None:
+                raise BatchProductionError(
+                    "ambience_repair_store_unavailable",
+                    "The installed prepared-adventure store is unavailable.",
+                    stage="ambience_repair_preview",
+                )
+            with self.store._locked(), self.library._lock:
+                prepared = self._prepare_installed_ambience_repair(
+                    adventure_id,
+                    revision,
+                    production,
+                    confirmed_unmixed=confirmed_unmixed,
+                )
+            result = {
+                **prepared["public"],
+                "operation_id": operation_id,
+            }
+            report = {
+                "schema_version": 1,
+                "operation_id": operation_id,
+                "operation": "preview",
+                "status": "preview_ready",
+                "adventure_id": adventure_id,
+                "revision": revision,
+                "events": result["events"],
+                "preview_hash": result["preview_hash"],
+                "provider_calls": 0,
+                "estimated_cost_gbp": 0.0,
+                "master_files_required": 0,
+            }
+            result["report"] = self._write_ambience_repair_report(report)
+            return result
+        except Exception as error:
+            report = self._ambience_repair_error_report(
+                operation_id,
+                "preview",
+                adventure_id,
+                revision,
+                error,
+            )
+            report_name = self._write_ambience_repair_report(report)
+            if report_name is None:
+                report["report_save_failed"] = True
+            if isinstance(error, BatchProductionError):
+                error.details.setdefault("operation_id", operation_id)
+                if report_name:
+                    error.details.setdefault("report", report_name)
+                raise
+            raise BatchProductionError(
+                "ambience_repair_preview_failed",
+                "The installed ambience dry-run could not be completed.",
+                stage="ambience_repair_preview",
+                details={
+                    "exception_type": type(error).__name__,
+                    "operation_id": operation_id,
+                    "report": report_name,
+                },
+                next_action="Download the repair report, verify the installed revision and Sound Archive files, then run the preview again.",
+            ) from error
+        finally:
+            if acquired:
+                _WORKER_GUARD.release()
+
+    def execute_installed_ambience_repair(
+        self,
+        adventure_id,
+        revision,
+        production,
+        *,
+        preview_hash,
+        confirmed_unmixed=False,
+    ):
+        operation_id = uuid.uuid4().hex
+        acquired = False
+        try:
+            if not _WORKER_GUARD.acquire(blocking=False):
+                raise BatchProductionError(
+                    "worker_busy",
+                    "Wait for all active production workers to finish before repairing installed ambience.",
+                    stage="ambience_repair_execute",
+                )
+            acquired = True
+            if (
+                not isinstance(preview_hash, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", preview_hash)
+            ):
+                raise BatchProductionError(
+                    "ambience_repair_preview_required",
+                    "A current dry-run preview is required before repair.",
+                    stage="ambience_repair_execute",
+                )
+            if self.store is None:
+                raise BatchProductionError(
+                    "ambience_repair_store_unavailable",
+                    "The installed prepared-adventure store is unavailable.",
+                    stage="ambience_repair_execute",
+                )
+            with self.library._lock:
+                prepared = self._prepare_installed_ambience_repair(
+                    adventure_id,
+                    revision,
+                    production,
+                    confirmed_unmixed=confirmed_unmixed,
+                )
+            if prepared["public"]["preview_hash"] != preview_hash:
+                raise BatchProductionError(
+                    "ambience_repair_preview_stale",
+                    "The installed adventure, cue assets, or confirmation changed after preview.",
+                    stage="ambience_repair_execute",
+                    details={
+                        "expected": preview_hash,
+                        "actual": prepared["public"]["preview_hash"],
+                    },
+                    next_action="Run a new dry-run preview and confirm its exact event list before continuing.",
+                )
+            event_updates = {}
+            for event_id, event in prepared["event_updates"].items():
+                try:
+                    mixed_audio = audio_mixer.mix_looping_cues_into_telephone_wav(
+                        event["telephone_wav"],
+                        event["cues"],
+                    )
+                except audio_mixer.AudioMixError as error:
+                    raise BatchProductionError(
+                        "ambience_repair_mix_failed",
+                        f"Installed event {event_id} could not be mixed safely.",
+                        stage="ambience_repair_mix",
+                        details={
+                            "event_id": event_id,
+                            "exception_type": type(error).__name__,
+                            "actual": str(error),
+                        },
+                    ) from error
+                quality = self._inspect_final_telephone(mixed_audio)
+                if not self._quality_is_acceptable(quality):
+                    raise BatchProductionError(
+                        "ambience_repair_quality_failed",
+                        f"Installed event {event_id} failed the telephone-quality gate; no files were replaced.",
+                        stage="ambience_repair_quality_gate",
+                        details={
+                            "event_id": event_id,
+                            "peak_dbfs": quality.get("peak_dbfs"),
+                            "rms_dbfs": quality.get("rms_dbfs"),
+                            "clipped_fraction": quality.get(
+                                "clipped_fraction"
+                            ),
+                            "status": quality.get("status"),
+                        },
+                        next_action="Lower the ambience gain or correct the installed recording, then run a fresh dry-run preview.",
+                    )
+                event_updates[event_id] = {
+                    "audio": mixed_audio,
+                    "expected_sha256": event["input_sha256"],
+                    "cues": [
+                        {
+                            "asset_id": cue["asset_id"],
+                            "revision": cue["revision"],
+                        }
+                        for cue in event["cues"]
+                    ],
+                    "quality": {
+                        "peak_dbfs": quality.get("peak_dbfs"),
+                        "rms_dbfs": quality.get("rms_dbfs"),
+                        "clipped_fraction": quality.get(
+                            "clipped_fraction"
+                        ),
+                    },
+                }
+            result = self.store.update_installed_event_audio(
+                adventure_id,
+                revision,
+                expected_manifest_sha256=prepared["manifest_sha256"],
+                event_updates=event_updates,
+            )
+            report = {
+                "schema_version": 1,
+                "operation_id": operation_id,
+                "operation": "execute",
+                "status": "completed",
+                "adventure_id": adventure_id,
+                "revision": revision,
+                "events": [
+                    {
+                        "event_id": event_id,
+                        "quality": event_updates[event_id]["quality"],
+                    }
+                    for event_id in result["updated_events"]
+                ],
+                "installed_manifest_sha256": result[
+                    "installed_manifest_sha256"
+                ],
+                "provider_calls": 0,
+                "estimated_cost_gbp": 0.0,
+                "master_files_required": 0,
+            }
+            response = {
+                **result,
+                "status": "completed",
+                "operation_id": operation_id,
+                "provider_calls": 0,
+                "estimated_cost_gbp": 0.0,
+                "master_files_required": 0,
+            }
+            response["report"] = self._write_ambience_repair_report(report)
+            return response
+        except Exception as error:
+            report = self._ambience_repair_error_report(
+                operation_id,
+                "execute",
+                adventure_id,
+                revision,
+                error,
+            )
+            report_name = self._write_ambience_repair_report(report)
+            if report_name is None:
+                report["report_save_failed"] = True
+            if isinstance(error, BatchProductionError):
+                error.details.setdefault("operation_id", operation_id)
+                if report_name:
+                    error.details.setdefault("report", report_name)
+                raise
+            if isinstance(error, prepared_adventures.PreparedAdventureError):
+                raise BatchProductionError(
+                    error.code,
+                    str(error),
+                    stage=error.stage or "ambience_repair_commit",
+                    details={
+                        key: value
+                        for key, value in {
+                            "field": error.field,
+                            "affected_file": error.affected_file,
+                            "expected": error.expected,
+                            "actual": error.actual,
+                            "operation_id": operation_id,
+                            "report": report_name,
+                        }.items()
+                        if value is not None
+                    },
+                    next_action=error.next_action,
+                ) from error
+            raise BatchProductionError(
+                "ambience_repair_failed",
+                "The installed ambience repair failed before completion.",
+                stage="ambience_repair_execute",
+                details={
+                    "exception_type": type(error).__name__,
+                    "operation_id": operation_id,
+                    "report": report_name,
+                },
+                next_action="Download the repair report, keep the installed revision unchanged, and run a fresh preview before retrying.",
+            ) from error
+        finally:
+            if acquired:
+                _WORKER_GUARD.release()
+
     @staticmethod
     def _validated_production_review_report(content):
         try:
@@ -9626,6 +10536,7 @@ class BatchProducer:
             "rendered_speaker_diagnostics": {},
             "multi_speaker_diagnostics": [],
             "turn_assets": {},
+            "single_speech_audio_by_key": {},
         }
         event_ids = descriptor["events"]
         sfx_events = {event_id: [] for event_id in event_ids}
@@ -10058,22 +10969,41 @@ class BatchProducer:
                 if not reusable_id:
                     speech_cache = descriptor.get("speech_cache", {}).get(turn_key)
                     if speech_cache:
-                        cached_speech = self._read_speech_cache(
-                            speech_cache.get("key_sha256"),
-                            expected_master_sha256=speech_cache.get(
-                                "master_sha256"
-                            ),
-                            expected_telephone_sha256=speech_cache.get(
-                                "telephone_sha256"
-                            ),
+                        cache_key = speech_cache.get("key_sha256")
+                        audio = (
+                            products["single_speech_audio_by_key"].get(cache_key)
+                            if speech_cache.get("in_plan_cache_hit") is True
+                            else None
                         )
-                        if cached_speech is None:
-                            raise BatchProductionError(
-                                "speech_cache_invalid",
-                                "A previously validated speech clip changed after this plan was created; create a new plan before continuing.",
-                                stage="audio_resolution",
+                        if audio is None:
+                            cached_speech = self._read_speech_cache(
+                                cache_key,
+                                expected_master_sha256=speech_cache.get(
+                                    "master_sha256"
+                                ),
+                                expected_telephone_sha256=speech_cache.get(
+                                    "telephone_sha256"
+                                ),
                             )
-                        audio = cached_speech["master"]
+                            if cached_speech is None:
+                                model = descriptor.get(
+                                    "tts_models", {}
+                                ).get(turn_key)
+                                if (
+                                    speech_cache.get("in_plan_cache_hit")
+                                    is True
+                                    and model
+                                    in job.get("rate_limited_models", {})
+                                ):
+                                    event_missing_speech = True
+                                    turn_index += 1
+                                    continue
+                                raise BatchProductionError(
+                                    "speech_cache_invalid",
+                                    "A previously validated speech clip changed after this plan was created; create a new plan before continuing.",
+                                    stage="audio_resolution",
+                                )
+                            audio = cached_speech["master"]
                         products["turn_assets"][f"{event_id}:{turn_index}"] = {
                             "reuse": True,
                             "speech_cache_key_sha256": speech_cache["key_sha256"],
@@ -10094,6 +11024,10 @@ class BatchProducer:
                             turn["text"],
                             turn["voice_id"],
                             direction=_turn_tts_direction(turn),
+                            single_speech_cache_key=self._speech_cache_key(
+                                turn,
+                                model,
+                            ),
                             job_provider=job_provider,
                         )
                         if (
@@ -10124,6 +11058,9 @@ class BatchProducer:
                         turn,
                         production,
                     )
+                products["single_speech_audio_by_key"][
+                    self._speech_cache_key(turn, rendered_model)
+                ] = audio
                 rendered_speakers.append({
                     "speaker_id": turn.get("speaker_id", ""),
                     "voice_id": turn.get("voice_id", ""),
@@ -10435,6 +11372,7 @@ class BatchProducer:
         multi_speaker_turns=None,
         multi_speaker_voice_map=None,
         multi_speech_cache_key=None,
+        single_speech_cache_key=None,
     ):
         provider_kind = "mock" if job["mode"] == "mock" else "gemini-v1"
         provider_adapter = (
@@ -10506,6 +11444,7 @@ class BatchProducer:
                     direction,
                     cached,
                     multi_speech_cache_key=multi_speech_cache_key,
+                    single_speech_cache_key=single_speech_cache_key,
                 )
                 normalized_music = self._cache_generated_music(
                     job,
@@ -10535,6 +11474,7 @@ class BatchProducer:
                         direction,
                         legacy_cached,
                         multi_speech_cache_key=multi_speech_cache_key,
+                        single_speech_cache_key=single_speech_cache_key,
                     )
                     normalized_music = self._cache_generated_music(
                         job,
@@ -10719,6 +11659,7 @@ class BatchProducer:
             direction,
             cache_key,
             multi_speech_cache_key=multi_speech_cache_key,
+            single_speech_cache_key=single_speech_cache_key,
         )
         normalized_music = self._cache_generated_music(
             job,
@@ -11026,6 +11967,13 @@ class BatchProducer:
         return _sha256(_canonical_json({
             "voice_id": turn["voice_id"],
             "tts_model": model,
+            "voice_effect": turn.get("voice_effect", "none"),
+            "performance_direction": turn.get(
+                "performance_direction",
+                "",
+            ),
+            "direction": turn.get("direction", ""),
+            "text": turn["text"],
             "rendered_prompt": render_tts_prompt(
                 turn["text"],
                 direction,
@@ -11042,10 +11990,12 @@ class BatchProducer:
         audio,
         *,
         multi_speech_cache_key=None,
+        single_speech_cache_key=None,
     ):
         if model in TTS_MODELS and job.get("mode") == "execute":
             self._write_speech_cache(
                 multi_speech_cache_key
+                or single_speech_cache_key
                 or self._speech_cache_key({
                     "voice_id": voice,
                     "performance_direction": direction,

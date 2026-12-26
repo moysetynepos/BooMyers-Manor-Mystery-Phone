@@ -1121,6 +1121,36 @@ class HistoryLedgerHelperTests(unittest.TestCase):
                     "category": "ambience",
                     "title": "A distant fireplace",
                 },
+                "custom.ambience.cat_loud_rumbling_purr": {
+                    "id": "custom.ambience.cat_loud_rumbling_purr",
+                    "category": "ambience",
+                    "title": "Cat loud rumbling purr",
+                },
+                "custom.ambience.quiet_creaking_old_house_night": {
+                    "id": "custom.ambience.quiet_creaking_old_house_night",
+                    "category": "ambience",
+                    "title": "Quiet creaking old house at night",
+                },
+                "custom.ambience.antique_clock_ticking": {
+                    "id": "custom.ambience.antique_clock_ticking",
+                    "category": "ambience",
+                    "title": "Antique clock ticking",
+                },
+                "custom.ambience.steady_rain_on_glass": {
+                    "id": "custom.ambience.steady_rain_on_glass",
+                    "category": "ambience",
+                    "title": "Steady rain on glass",
+                },
+                "custom.ambience.coastal_cliff_wind_waves": {
+                    "id": "custom.ambience.coastal_cliff_wind_waves",
+                    "category": "ambience",
+                    "title": "Coastal cliff wind and waves",
+                },
+                "custom.ambience.steam_train_rhythmic_chugging": {
+                    "id": "custom.ambience.steam_train_rhythmic_chugging",
+                    "category": "ambience",
+                    "title": "Steam train rhythmic chugging",
+                },
             }
 
             def get_asset(self, asset_id):
@@ -1134,6 +1164,8 @@ class HistoryLedgerHelperTests(unittest.TestCase):
         production = {
             "voice_model": "deprecated",
             "unsupported_test_key": True,
+            "combine_two_speaker_scenes": True,
+            "multi_speaker_turn_cap": 4,
             "music_cues": [{"event_id": "stage:1"}],
             "music_gain_db": -14.0,
             "sfx_cues": [
@@ -1146,6 +1178,42 @@ class HistoryLedgerHelperTests(unittest.TestCase):
                     "event_id": "stage:2",
                     "asset_id": "archive.rain",
                     "loop": False,
+                },
+                {
+                    "event_id": "stage:1",
+                    "asset_id": "custom.ambience.cat_loud_rumbling_purr",
+                    "loop": True,
+                },
+                {
+                    "event_id": "stage:1",
+                    "asset_id": (
+                        "custom.ambience.quiet_creaking_old_house_night"
+                    ),
+                    "loop": True,
+                },
+                {
+                    "event_id": "stage:1",
+                    "asset_id": "custom.ambience.antique_clock_ticking",
+                    "loop": True,
+                },
+                {
+                    "event_id": "stage:1",
+                    "asset_id": "custom.ambience.steady_rain_on_glass",
+                    "loop": True,
+                },
+                {
+                    "event_id": "stage:1",
+                    "asset_id": "custom.ambience.coastal_cliff_wind_waves",
+                    "loop": True,
+                },
+                {
+                    "event_id": (
+                        "stage:1"
+                    ),
+                    "asset_id": (
+                        "custom.ambience.steam_train_rhythmic_chugging"
+                    ),
+                    "loop": True,
                 },
                 {
                     "event_id": "ending:success",
@@ -1183,6 +1251,8 @@ class HistoryLedgerHelperTests(unittest.TestCase):
         )
         self.assertIn("unsupported_test_key", unknown_key_warning)
         self.assertNotIn("music_gain_db", unknown_key_warning)
+        self.assertNotIn("combine_two_speaker_scenes", unknown_key_warning)
+        self.assertNotIn("multi_speaker_turn_cap", unknown_key_warning)
         self.assertEqual(
             sum("Found the unsupported key 'voice_model'" in item for item in warnings),
             1,

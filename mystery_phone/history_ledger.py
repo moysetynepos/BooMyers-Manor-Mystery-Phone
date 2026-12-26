@@ -152,7 +152,8 @@ _FOUR_DIGIT_CODE = re.compile(r"[0-9]{4}\Z")
 _MUSICAL_TERMS = (
     "music", "musical", "piano", "organ", "strings", "violin", "cello",
     "harp", "orchestra", "jazz", "waltz", "melody", "choir", "choral",
-    "hymn", "carol", "synth", "score", "soundtrack", "ballroom", "band",
+    "hymn", "carol", "song", "synth", "score", "soundtrack", "ballroom",
+    "lounge", "band",
     "gramophone", "accordion", "harpsichord", "flute", "lullaby", "music_box",
 )
 _MUSICAL_TERM_PATTERN = re.compile(
@@ -181,6 +182,8 @@ _PRODUCTION_KEYS = {
     "ambience",
     "music_cues",
     "music_gain_db",
+    "combine_two_speaker_scenes",
+    "multi_speaker_turn_cap",
 }
 
 
@@ -1701,28 +1704,15 @@ def _cue_events(value):
 def _asset_is_musical(asset_id, asset):
     values = [asset_id]
     if isinstance(asset, dict):
-        if asset.get("category") == "music":
-            return True
         values.extend(
             asset.get(key)
             for key in (
+                "category",
                 "display_name",
                 "title",
-                "prompt",
-                "source_prompt",
-                "tags",
             )
         )
-        provenance = asset.get("source_provenance")
-        if isinstance(provenance, dict):
-            values.extend(
-                provenance.get(key)
-                for key in (
-                    "source_prompt",
-                    "source_title",
-                    "source_description",
-                )
-            )
+        values.append(asset.get("tags"))
     text = " ".join(
         str(value) for value in values if isinstance(value, (str, list, tuple))
     )

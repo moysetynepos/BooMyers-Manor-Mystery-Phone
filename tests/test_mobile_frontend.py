@@ -3256,6 +3256,23 @@ const viewPlainTextReport = __VIEW_PLAIN_TEXT_REPORT__;
         self.assertIn('production.character_tts_model ||= "gemini-3.8-flash-tts"', JAVASCRIPT)
         self.assertIn('production.operator_tts_model ||= "gemini-3.8-flash-tts"', JAVASCRIPT)
 
+    def test_installed_ambience_repair_is_nested_under_tools_and_uses_dialog(self):
+        production = _function_source("renderProduction")
+        repair_card = _function_source("renderAmbienceRepairCard")
+        confirmation = _function_source("confirmInstalledAmbienceRepair")
+        self.assertIn("tools.append(renderAmbienceRepairCard())", production)
+        self.assertIn('card("Repair Installed Story Ambience", null)', repair_card)
+        self.assertIn("Preview Repair (Free)", repair_card)
+        self.assertIn("Exact events to update", repair_card)
+        self.assertIn("Apply Repair", repair_card)
+        self.assertIn("confirmAction({", confirmation)
+        self.assertNotRegex(
+            repair_card + confirmation,
+            r"\b(?:alert|confirm|prompt)\s*\(",
+        )
+        self.assertNotIn("<select", repair_card)
+        self.assertIn("dialog:not([open]) { display: none; }", STYLESHEET)
+
     def test_local_playback_has_no_waiting_screen_or_browser_ringtone(self):
         self.assertNotIn("#incoming", JAVASCRIPT)
         self.assertNotIn("ringtone.wav", JAVASCRIPT)

@@ -22,7 +22,7 @@ else:
     import prepared_fixture
 
 
-APPLICATION_VERSION = "0.1.60"
+APPLICATION_VERSION = "0.1.61"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 LOGGER = logging.getLogger("boomyers.mobile_interface")
 MAX_IMPORTED_PACKAGES = 8
@@ -765,6 +765,12 @@ class BooMyersApplication:
             "package_endpoint": "api/batch-production/jobs/{job_id}/package",
             "production_review_report_endpoint": (
                 "api/batch-production/jobs/{job_id}/production-review-report"
+            ),
+            "ambience_repair_preview_endpoint": (
+                "api/prepared-adventures/ambience-repair/preview"
+            ),
+            "ambience_repair_apply_endpoint": (
+                "api/prepared-adventures/ambience-repair/apply"
             ),
             "progress_endpoint": "api/batch-production/jobs/{job_id}/progress",
             "phrase_batch_plan_endpoint": (

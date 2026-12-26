@@ -1961,7 +1961,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
 
         self.assertEqual(status, 200)
         self.assertEqual(pack["schema_version"], 1)
-        self.assertEqual(pack["application_version"], "0.1.60")
+        self.assertEqual(pack["application_version"], "0.1.61")
         self.assertIsInstance(pack["generated_at"], str)
         self.assertIsInstance(pack["showrunner_brief"], str)
         self.assertIsInstance(pack["history_summary"], dict)

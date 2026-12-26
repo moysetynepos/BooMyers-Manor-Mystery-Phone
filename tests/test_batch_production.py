@@ -553,7 +553,7 @@ class BatchProducerTests(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=AssertionError("network call")):
             plan = self.producer.create_plan(self.adventure)
         self.assertEqual(plan["event_count"], 27)
-        self.assertEqual(plan["request_count"], 28)
+        self.assertEqual(plan["request_count"], 23)
         self.assertEqual(plan["provider_calls"], 0)
         self.assertTrue(plan["network_free"])
         self.assertIn("plan_hash", plan)
@@ -724,6 +724,349 @@ class BatchProducerTests(unittest.TestCase):
             f"{asset_id}.wav",
             audio_library._offline_foley_metadata(variant),
         )
+
+    def _install_ambience_repair_fixture(self):
+        package_path = self.root / "ambience-repair-source.zip"
+        with zipfile.ZipFile(self.source_package) as source:
+            files = {
+                name: source.read(name)
+                for name in source.namelist()
+            }
+        frames = 16000
+        samples = [
+            int(3000 * math.sin(2 * math.pi * 440 * index / 8000))
+            for index in range(frames)
+        ]
+        stream = io.BytesIO()
+        with wave.open(stream, "wb") as output:
+            output.setnchannels(1)
+            output.setsampwidth(2)
+            output.setframerate(8000)
+            output.writeframes(struct.pack(f"<{frames}h", *samples))
+        event_path = "audio/opening.wav"
+        files[event_path] = stream.getvalue()
+        manifest = json.loads(files["manifest.json"])
+        manifest["files"][event_path] = _sha256(files[event_path])
+        files["manifest.json"] = json.dumps(
+            manifest,
+            sort_keys=True,
+            indent=2,
+        ).encode("utf-8")
+        with zipfile.ZipFile(
+            package_path,
+            "w",
+            compression=zipfile.ZIP_STORED,
+        ) as destination:
+            for name, content in sorted(files.items()):
+                destination.writestr(name, content)
+        imported = self.store.import_packages([package_path])[0]
+        self.assertEqual(imported["playback_readiness"], "ready")
+        asset = self._add_core_foley("core_foley.sfx.rain_windowpane")
+        production = {
+            "sfx_cues": [{
+                "event_id": "opening",
+                "asset_id": asset["id"],
+                "revision": 1,
+                "start_seconds": 0,
+                "loop": True,
+                "gain_db": -20,
+            }],
+        }
+        return imported, asset, production
+
+    def test_installed_ambience_repair_preview_execute_and_prevent_double_layer(self):
+        imported, asset, production = self._install_ambience_repair_fixture()
+        adventure_id = imported["adventure_id"]
+        revision = imported["revision"]
+        self.store.save_history_feedback(
+            adventure_id,
+            revision,
+            5,
+            "Keep the quiet rain bed.",
+        )
+        history_before = self.store.history_ledger_path.read_bytes()
+        catalog_before = self.library.catalog_path.read_bytes()
+        revision_info = self.store._read_registry()["adventures"][
+            adventure_id
+        ]["revisions"][str(revision)]
+        revision_root, _manifest, _adventure = self.store._read_installed_adventure(
+            adventure_id,
+            revision,
+            revision_info,
+        )
+        event_path = revision_root / "audio" / "opening.wav"
+        input_audio = event_path.read_bytes()
+        manifest_path = revision_root / "manifest.json"
+        manifest_before = manifest_path.read_bytes()
+        registry_before = self.store._read_registry()
+
+        self.producer.options["batch_audio_execution_enabled"] = False
+        with (
+            patch.object(
+                self.producer.provider,
+                "synthesize_speech",
+                side_effect=AssertionError("repair attempted speech generation"),
+            ),
+            patch.object(
+                self.producer.provider,
+                "generate_music",
+                side_effect=AssertionError("repair attempted music generation"),
+            ),
+        ):
+            preview = self.producer.preview_installed_ambience_repair(
+                adventure_id,
+                revision,
+                production,
+            )
+            self.assertEqual(preview["status"], "preview")
+            self.assertTrue(preview["dry_run"])
+            self.assertEqual(
+                [event["event_id"] for event in preview["events"]],
+                ["opening"],
+            )
+            self.assertEqual(preview["events"][0]["cues"][0]["asset_id"], asset["id"])
+            self.assertEqual(preview["provider_calls"], 0)
+            self.assertEqual(preview["estimated_cost_gbp"], 0.0)
+            self.assertEqual(preview["master_files_required"], 0)
+            preview_report = (
+                self.producer.ambience_repair_reports_root
+                / preview["report"]
+            ).read_text(encoding="utf-8")
+            self.assertIn("Outcome: PREVIEW READY", preview_report)
+            self.assertIn("Estimated cost: £0.00", preview_report)
+            self.assertEqual(event_path.read_bytes(), input_audio)
+            self.assertEqual(manifest_path.read_bytes(), manifest_before)
+            self.assertEqual(
+                self.store.history_ledger_path.read_bytes(),
+                history_before,
+            )
+
+            repaired = self.producer.execute_installed_ambience_repair(
+                adventure_id,
+                revision,
+                production,
+                preview_hash=preview["preview_hash"],
+            )
+
+        self.assertEqual(repaired["status"], "completed")
+        self.assertEqual(repaired["updated_events"], ["opening"])
+        self.assertEqual(repaired["provider_calls"], 0)
+        self.assertEqual(repaired["estimated_cost_gbp"], 0.0)
+        self.assertEqual(repaired["master_files_required"], 0)
+        completed_report = (
+            self.producer.ambience_repair_reports_root
+            / repaired["report"]
+        ).read_text(encoding="utf-8")
+        self.assertIn("Outcome: SUCCESS", completed_report)
+        output_audio = event_path.read_bytes()
+        self.assertNotEqual(output_audio, input_audio)
+        self.assertEqual(self.store.history_ledger_path.read_bytes(), history_before)
+        self.assertEqual(self.library.catalog_path.read_bytes(), catalog_before)
+        manifest = json.loads(manifest_path.read_bytes())
+        repair_marker = manifest["ambience_repairs"]["opening"]
+        self.assertEqual(repair_marker["status"], "repaired")
+        self.assertEqual(repair_marker["output_sha256"], _sha256(output_audio))
+        self.assertEqual(
+            self.store._read_registry()["adventures"][adventure_id]["revisions"][
+                str(revision)
+            ]["installed_manifest_sha256"],
+            _sha256(manifest_path.read_bytes()),
+        )
+        with self.assertRaises(BatchProductionError) as repeated:
+            self.producer.preview_installed_ambience_repair(
+                adventure_id,
+                revision,
+                production,
+            )
+        self.assertEqual(
+            repeated.exception.code,
+            "ambience_repair_double_layer_blocked",
+        )
+        manifest["files"]["audio/opening.wav"] = _sha256(input_audio)
+        manifest_after_unmix = json.dumps(
+            manifest,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        event_path.write_bytes(input_audio)
+        manifest_path.write_bytes(manifest_after_unmix)
+        registry_after_unmix = self.store._read_registry()
+        revision_after_unmix = registry_after_unmix["adventures"][
+            adventure_id
+        ]["revisions"][str(revision)]
+        revision_after_unmix["file_hashes"]["audio/opening.wav"] = _sha256(
+            input_audio
+        )
+        revision_after_unmix["file_hashes"]["manifest.json"] = _sha256(
+            manifest_after_unmix
+        )
+        revision_after_unmix["installed_manifest_sha256"] = _sha256(
+            manifest_after_unmix
+        )
+        self.store._write_registry(registry_after_unmix)
+        with self.assertRaises(BatchProductionError) as unmix_not_confirmed:
+            self.producer.preview_installed_ambience_repair(
+                adventure_id,
+                revision,
+                production,
+            )
+        self.assertEqual(
+            unmix_not_confirmed.exception.code,
+            "ambience_repair_double_layer_blocked",
+        )
+        confirmed_unmix = self.producer.preview_installed_ambience_repair(
+            adventure_id,
+            revision,
+            production,
+            confirmed_unmixed=True,
+        )
+        self.assertEqual(confirmed_unmix["status"], "preview")
+        self.assertEqual(
+            [event["event_id"] for event in confirmed_unmix["events"]],
+            ["opening"],
+        )
+        self.assertEqual(
+            self.store.history_ledger_path.read_bytes(),
+            history_before,
+        )
+
+    def test_installed_ambience_repair_quality_failure_leaves_every_event_untouched(self):
+        imported, _asset, production = self._install_ambience_repair_fixture()
+        adventure_id = imported["adventure_id"]
+        revision = imported["revision"]
+        production["sfx_cues"].append({
+            **production["sfx_cues"][0],
+            "event_id": "directory",
+        })
+        preview = self.producer.preview_installed_ambience_repair(
+            adventure_id,
+            revision,
+            production,
+        )
+        revision_info = self.store._read_registry()["adventures"][
+            adventure_id
+        ]["revisions"][str(revision)]
+        revision_root, _manifest, _adventure = self.store._read_installed_adventure(
+            adventure_id,
+            revision,
+            revision_info,
+        )
+        event_paths = {
+            name: revision_root / "audio" / f"{name}.wav"
+            for name in ("opening", "directory")
+        }
+        input_bytes = {
+            name: path.read_bytes()
+            for name, path in event_paths.items()
+        }
+        manifest_path = revision_root / "manifest.json"
+        manifest_before = manifest_path.read_bytes()
+        registry_before = self.store.registry_path.read_bytes()
+        failure_report = None
+        with patch.object(
+            self.producer,
+            "_inspect_final_telephone",
+            side_effect=[
+                {
+                    "status": "valid",
+                    "peak_dbfs": -20.0,
+                    "rms_dbfs": -30.0,
+                    "clipped_fraction": 0.0,
+                },
+                {
+                    "status": "invalid",
+                    "peak_dbfs": 0.0,
+                    "rms_dbfs": -30.0,
+                    "clipped_fraction": 0.01,
+                },
+            ],
+        ):
+            with self.assertRaises(BatchProductionError) as raised:
+                self.producer.execute_installed_ambience_repair(
+                    adventure_id,
+                    revision,
+                    production,
+                    preview_hash=preview["preview_hash"],
+                )
+        self.assertEqual(
+            raised.exception.code,
+            "ambience_repair_quality_failed",
+        )
+        failure_report = raised.exception.details.get("report")
+        self.assertTrue(failure_report)
+        self.assertTrue(
+            (
+                self.producer.ambience_repair_reports_root
+                / failure_report
+            ).is_file()
+        )
+        self.assertEqual(
+            {name: path.read_bytes() for name, path in event_paths.items()},
+            input_bytes,
+        )
+        self.assertEqual(manifest_path.read_bytes(), manifest_before)
+        self.assertEqual(self.store.registry_path.read_bytes(), registry_before)
+
+    def test_ambience_repair_endpoint_returns_409_while_worker_is_active(self):
+        options = {
+            "audio_library_management_enabled": True,
+            "audio_production_enabled": True,
+            "batch_audio_execution_enabled": False,
+        }
+        management_server = AudioLibraryManagementServer(
+            ("127.0.0.1", 0),
+            AudioLibraryManagementHandler,
+            self.library,
+            object(),
+            options,
+            trusted_proxy_ip="127.0.0.1",
+            batch_producer=self.producer,
+        )
+        server_thread = threading.Thread(
+            target=management_server.serve_forever,
+            daemon=True,
+        )
+        server_thread.start()
+        ingress_path = "/api/hassio_ingress/" + ("d" * 24)
+        base_url = (
+            f"http://127.0.0.1:{management_server.server_port}"
+            f"{ingress_path}"
+        )
+        worker_guard_acquired = False
+        try:
+            worker_guard_acquired = _WORKER_GUARD.acquire(blocking=False)
+            self.assertTrue(worker_guard_acquired)
+            request = urllib.request.Request(
+                base_url + "/api/prepared-adventures/ambience-repair/preview",
+                data=json.dumps({
+                    "adventure_id": "assignment26-batch-fixture",
+                    "revision": 1,
+                    "production": {"sfx_cues": []},
+                    "confirmed_unmixed": False,
+                }).encode("utf-8"),
+                headers={
+                    "X-Ingress-Path": ingress_path,
+                    "Content-Type": "application/json",
+                    "X-BooMyers-Request": "same-origin",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    status = response.status
+                    body = response.read()
+            except urllib.error.HTTPError as error:
+                status = error.code
+                body = error.read()
+            self.assertEqual(status, 409)
+            self.assertEqual(json.loads(body)["code"], "worker_busy")
+        finally:
+            if worker_guard_acquired:
+                _WORKER_GUARD.release()
+            management_server.shutdown()
+            server_thread.join(timeout=3)
+            management_server.server_close()
 
     def test_sound_archive_preflight_rejects_bad_ids_revisions_and_disabled_assets(self):
         asset = self._add_core_foley()
@@ -1087,7 +1430,7 @@ class BatchProducerTests(unittest.TestCase):
             }],
         )
 
-    def test_voice_effects_are_distinct_telephone_safe_and_cache_key_neutral(self):
+    def test_voice_effects_are_distinct_telephone_safe_and_cache_sensitive(self):
         source = _test_wav(amplitude=6000, frames=24000)
         outputs = {
             effect: audio_mixer.mix_authored_script([{
@@ -1121,7 +1464,7 @@ class BatchProducerTests(unittest.TestCase):
             )
             for effect in audio_mixer.VOICE_EFFECTS
         }
-        self.assertEqual(len(cache_keys), 1)
+        self.assertEqual(len(cache_keys), len(audio_mixer.VOICE_EFFECTS))
         mix_keys = {
             audio_mixer.mix_cache_key(
                 {
@@ -1606,7 +1949,7 @@ class BatchProducerTests(unittest.TestCase):
                             "prompt": "An original short instrumental cue.",
                         }]},
                     )
-                    self.assertEqual(plan["request_count"], 29)
+                    self.assertEqual(plan["request_count"], 24)
 
     def test_seasonal_music_guidance_accepts_theme_but_blocks_secret_and_panpipes(self):
         adventure = json.loads(json.dumps(self.adventure))
@@ -1924,6 +2267,13 @@ class BatchProducerTests(unittest.TestCase):
         expected_key = _sha256(_canonical_json({
             "voice_id": character_turn["voice_id"],
             "tts_model": model,
+            "voice_effect": character_turn.get("voice_effect", "none"),
+            "performance_direction": character_turn.get(
+                "performance_direction",
+                "",
+            ),
+            "direction": character_turn.get("direction", ""),
+            "text": character_turn["text"],
             "rendered_prompt": rendered,
         }))
         self.assertEqual(base_key, expected_key)
@@ -2407,7 +2757,7 @@ class BatchProducerTests(unittest.TestCase):
         unapproved_plan = self.producer.create_plan(adventure, production)
         self.assertEqual(
             unapproved_plan["model_counts"]["gemini-3.8-flash-tts"]["reuse"],
-            0,
+            5,
         )
         catalog = self.library._catalog()
         stored = next(asset for asset in catalog["assets"] if asset["id"] == phrase["id"])
@@ -2417,11 +2767,11 @@ class BatchProducerTests(unittest.TestCase):
         plan = self.producer.create_plan(adventure, production)
         self.assertEqual(
             plan["model_counts"]["gemini-3.8-flash-tts"]["reuse"],
-            1,
+            6,
         )
         self.assertEqual(
             plan["model_counts"]["gemini-3.8-flash-tts"]["billable"],
-            27,
+            22,
         )
         self.assertEqual(
             plan["model_counts"]["gemini-3.8-flash-lite-tts"]["billable"],
@@ -2715,20 +3065,15 @@ class BatchProducerTests(unittest.TestCase):
             next_plan = self.producer.create_plan(self.adventure)
             for model in TTS_MODELS:
                 self.assertEqual(
-                    next_plan["model_counts"][model]["reuse"],
-                    plan["model_counts"][model]["billable"],
-                )
-                self.assertEqual(
                     next_plan["model_counts"][model]["billable"],
                     0,
                 )
-            self.assertEqual(
-                sum(
-                    next_plan["model_counts"][model]["reuse"]
-                    for model in TTS_MODELS
-                ),
-                first_plan_calls,
-            )
+                self.assertEqual(
+                    next_plan["model_counts"][model]["reuse"],
+                    plan["model_counts"][model]["reuse"]
+                    + plan["model_counts"][model]["billable"],
+                )
+            self.assertEqual(first_plan_calls, plan["request_count"])
             self.assertEqual(next_plan["request_count"], 0)
             descriptor = self.producer._load_plan(next_plan["plan_hash"])
             cached_speech = next(iter(descriptor["speech_cache"].values()))
@@ -3281,6 +3626,69 @@ class BatchProducerTests(unittest.TestCase):
             [0, 1],
         )
 
+    def test_looping_sfx_ambience_is_mixed_and_reported_in_rendered_event(self):
+        asset = self._add_core_foley("core_foley.sfx.rain_windowpane")
+        event_script = {
+            "schema_version": 1,
+            "events": {
+                "stage:1": [{
+                    "speaker": "mara_vale",
+                    "text": "The rain is still falling against the glass.",
+                }],
+            },
+        }
+
+        def render(adventure_id, with_ambience):
+            adventure = copy.deepcopy(self.adventure)
+            adventure["adventure_id"] = adventure_id
+            production = {
+                "audio_script": copy.deepcopy(event_script),
+                "combine_two_speaker_scenes": False,
+            }
+            if with_ambience:
+                production["sfx_cues"] = [{
+                    "event_id": "stage:1",
+                    "asset_id": asset["id"],
+                    "revision": 1,
+                    "start_seconds": 0,
+                    "loop": True,
+                    "gain_db": -20,
+                }]
+            plan = self.producer.create_plan(adventure, production)
+            queued = self.producer.start_job(plan["plan_hash"], mode="mock")
+            completed = self._wait(queued["job_id"])
+            self.assertEqual(completed["status"], "completed")
+            package = self.producer.get_package(queued["job_id"])
+            with zipfile.ZipFile(io.BytesIO(package)) as archive:
+                rendered_audio = archive.read("audio/stage-1.wav")
+            review = json.loads(
+                self.producer.get_production_review_report(queued["job_id"])
+            )
+            return rendered_audio, review
+
+        without_ambience, _ = render(
+            "assignment26-looping-sfx-without-bed",
+            False,
+        )
+        with_ambience, review = render(
+            "assignment26-looping-sfx-with-bed",
+            True,
+        )
+        cue = next(
+            item
+            for item in review["mixed_cues"]["stage:1"]
+            if item.get("asset_id") == asset["id"]
+        )
+
+        self.assertNotEqual(with_ambience, without_ambience)
+        self.assertEqual(cue["kind"], "sound_effect")
+        self.assertEqual(cue["asset_id"], asset["id"])
+        self.assertEqual(cue["revision"], 1)
+        self.assertTrue(cue["looped"])
+        self.assertGreater(cue["duration_seconds"], 0)
+        self.assertEqual(cue["gain_db"], -20)
+        self.assertEqual(cue["status"], "mixed")
+
     def test_identical_replay_batches_are_planned_and_synthesized_once(self):
         turns = [
             {"speaker": "mara_vale", "text": "The north gate is open."},
@@ -3368,6 +3776,73 @@ class BatchProducerTests(unittest.TestCase):
             },
         )
 
+    def test_identical_single_speaker_stage_and_replay_turns_deduplicate(self):
+        repeated_text = "The lantern is still burning beside the old bridge."
+        production = {
+            "combine_two_speaker_scenes": False,
+            "audio_script": {
+                "schema_version": 1,
+                "events": {
+                    "stage:1": [{
+                        "speaker": "mara_vale",
+                        "text": repeated_text,
+                    }],
+                    "replay:1": [{
+                        "speaker": "mara_vale",
+                        "text": repeated_text,
+                    }],
+                },
+            },
+        }
+        distinct_production = copy.deepcopy(production)
+        distinct_production["audio_script"]["events"]["replay:1"][0][
+            "text"
+        ] = "The lantern has gone dark beside the old bridge."
+        plan = self.producer.create_plan(self.adventure, production)
+        distinct_plan = self.producer.create_plan(
+            self.adventure,
+            distinct_production,
+        )
+        descriptor = self.producer._load_plan(plan["plan_hash"])
+        stage_turn = descriptor["script"]["stage:1"][0]
+        replay_turn = descriptor["script"]["replay:1"][0]
+        replay_cache = descriptor["speech_cache"][f"replay:1\0{0}"]
+        cache_key = self.producer._speech_cache_key(
+            stage_turn,
+            descriptor["tts_models"][f"stage:1\0{0}"],
+        )
+
+        self.assertEqual(cache_key, replay_cache["key_sha256"])
+        self.assertTrue(replay_cache["in_plan_cache_hit"])
+        self.assertEqual(replay_turn["text"], repeated_text)
+        self.assertEqual(plan["request_count"] + 1, distinct_plan["request_count"])
+
+        provider = GeminiAudioProvider()
+        self.producer.provider = provider
+        calls = []
+
+        def synthesize(text, *_args, **_kwargs):
+            calls.append(text)
+            return _test_speech_pcm()
+
+        with (
+            patch.object(provider, "synthesize_speech", side_effect=synthesize),
+            patch.object(provider, "generate_music", return_value=_test_wav()),
+            patch.object(self.producer, "tts_request_interval_seconds", 0),
+        ):
+            queued = self.producer.start_job(
+                plan["plan_hash"],
+                mode="execute",
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=plan["request_count"],
+            )
+            completed = self._wait(queued["job_id"])
+
+        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(calls.count(repeated_text), 1)
+        self.assertEqual(len(calls), plan["request_count"])
+
     def test_two_speaker_batch_is_skipped_when_only_one_single_turn_is_uncached(self):
         turns = [
             {"speaker": "mara_vale", "text": "The north gate is open."},
@@ -3402,7 +3877,7 @@ class BatchProducerTests(unittest.TestCase):
             cached_plan["speech_model_breakdown"][
                 "gemini-3.8-flash-lite-tts"
             ]["cached"],
-            3,
+            7,
         )
 
     def test_two_speaker_grouping_splits_on_effect_model_sfx_anchors_and_caps(self):
@@ -4510,7 +4985,7 @@ class BatchProducerTests(unittest.TestCase):
             self.assertEqual(paused["rate_limit_rejections"], 1)
             self.assertEqual(paused["requests_counted"], 10, paused)
             self.assertEqual(paused["requests_started"], 11)
-            self.assertEqual(paused["completed_items"], 10)
+            self.assertEqual(paused["completed_items"], 11)
             self.assertEqual(speech_calls + music_calls, 11)
             self.assertIn("8:00 AM UK time", paused["next_action"])
             self.assertIn("midnight Pacific Time", paused["next_action"])

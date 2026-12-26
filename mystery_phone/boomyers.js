@@ -168,6 +168,14 @@
   let batchBusy = false;
   let batchJobsLoaded = false;
   let batchPollingTimer = null;
+  let ambienceRepairAdventureId = "";
+  let ambienceRepairRevision = "";
+  let ambienceRepairFile = null;
+  let ambienceRepairConfirmedUnmixed = false;
+  let ambienceRepairPreview = null;
+  let ambienceRepairError = "";
+  let ambienceRepairNotice = "";
+  let ambienceRepairBusy = false;
   let voicePhraseBatchFile = null;
   let voicePhraseBatchPlan = null;
   let voicePhraseBatchJob = null;
@@ -3234,6 +3242,7 @@
     );
     historyExport.append(briefActions);
     tools.append(historyExport);
+    tools.append(renderAmbienceRepairCard());
 
     const importCard = card("Import Story Package", null);
     importCard.append(node(
@@ -3692,6 +3701,244 @@
     loading.setAttribute("role", "status");
     loading.append(node("span", "loading-indicator"), node("p", "", message));
     return loading;
+  }
+
+  function renderAmbienceRepairCard() {
+    const panel = card("Repair Installed Story Ambience", null);
+    let previewButton = null;
+    const updatePreviewButton = () => {
+      if (!previewButton) return;
+      previewButton.disabled = ambienceRepairBusy
+        || !ambienceRepairAdventureId
+        || !/^[1-9][0-9]{0,5}$/.test(ambienceRepairRevision)
+        || !ambienceRepairFile;
+    };
+    panel.append(node(
+      "p",
+      "body-copy",
+      "Restore only missing looping Sound Archive ambience on an already-installed story. This local repair uses the installed 8 kHz WAVs and costs £0.00; it makes no provider calls and requires no master files.",
+    ));
+    const identity = node("div", "filter-grid");
+    const adventureField = node("label", "field-label");
+    adventureField.append(node("span", "", "Installed adventure ID"));
+    const adventureInput = node("input", "text-field");
+    adventureInput.type = "text";
+    adventureInput.autocomplete = "off";
+    adventureInput.value = ambienceRepairAdventureId;
+    adventureInput.setAttribute("aria-label", "Installed adventure ID");
+    adventureInput.addEventListener("input", () => {
+      ambienceRepairAdventureId = adventureInput.value.trim();
+      ambienceRepairPreview = null;
+      ambienceRepairError = "";
+      updatePreviewButton();
+    });
+    adventureField.append(adventureInput);
+    const revisionField = node("label", "field-label");
+    revisionField.append(node("span", "", "Installed revision"));
+    const revisionInput = node("input", "text-field");
+    revisionInput.type = "number";
+    revisionInput.min = "1";
+    revisionInput.step = "1";
+    revisionInput.inputMode = "numeric";
+    revisionInput.value = ambienceRepairRevision;
+    revisionInput.setAttribute("aria-label", "Installed adventure revision");
+    revisionInput.addEventListener("input", () => {
+      ambienceRepairRevision = revisionInput.value.trim();
+      ambienceRepairPreview = null;
+      ambienceRepairError = "";
+      updatePreviewButton();
+    });
+    revisionField.append(revisionInput);
+    identity.append(adventureField, revisionField);
+    panel.append(identity);
+    panel.append(jsonFilePicker(
+      "Production JSON",
+      ".json,application/json,text/json,text/plain,application/octet-stream",
+      ambienceRepairFile,
+      ambienceRepairBusy,
+      (file) => {
+        ambienceRepairFile = file;
+        ambienceRepairPreview = null;
+        ambienceRepairError = "";
+      },
+    ));
+    const consentLabel = node("label", "checkbox-row");
+    const consent = node("input");
+    consent.type = "checkbox";
+    consent.checked = ambienceRepairConfirmedUnmixed;
+    consent.disabled = ambienceRepairBusy;
+    consent.setAttribute(
+      "aria-label",
+      "Confirm previously layered ambience was explicitly removed",
+    );
+    consent.addEventListener("change", () => {
+      ambienceRepairConfirmedUnmixed = consent.checked;
+      ambienceRepairPreview = null;
+      ambienceRepairError = "";
+    });
+    consentLabel.append(
+      consent,
+      node(
+        "span",
+        "",
+        "I have explicitly removed any previously layered ambience from the selected event WAVs.",
+      ),
+    );
+    panel.append(consentLabel, node(
+      "p",
+      "muted-copy",
+      "Leave this unchecked unless the installed WAVs were actually un-mixed. An unchanged repair is always blocked from being layered twice.",
+    ));
+    previewButton = button(
+      ambienceRepairBusy ? "Checking installed story…" : "Preview Repair (Free)",
+      "button-primary button-wide",
+      () => { void previewInstalledAmbienceRepair(); },
+      {
+        disabled: ambienceRepairBusy
+          || !ambienceRepairAdventureId
+          || !/^[1-9][0-9]{0,5}$/.test(ambienceRepairRevision)
+          || !ambienceRepairFile,
+      },
+    );
+    panel.append(previewButton);
+    if (ambienceRepairError) {
+      panel.append(node(
+        "p",
+        "error-message",
+        formatErrorForDisplay(ambienceRepairError),
+      ));
+    }
+    if (ambienceRepairNotice) {
+      panel.append(node("p", "success-message", ambienceRepairNotice));
+    }
+    if (ambienceRepairPreview) {
+      const preview = ambienceRepairPreview;
+      const details = node("section", "ambience-repair-preview");
+      details.setAttribute("aria-live", "polite");
+      details.append(
+        statusRow("Adventure", `${preview.adventure_id}@${preview.revision}`),
+        statusRow("Exact events to update", String(preview.events.length)),
+        statusRow("Provider calls", "0"),
+        statusRow("Estimated cost", "£0.00"),
+      );
+      for (const event of preview.events) {
+        const eventCard = node("article", "review-item-card");
+        eventCard.append(
+          node("h4", "", event.event_id),
+          node("p", "muted-copy", event.file),
+          node(
+            "p",
+            "body-copy",
+            `${event.duration_seconds} seconds · ${event.cues.length} looping ambience bed(s)`,
+          ),
+        );
+        for (const cue of event.cues) {
+          eventCard.append(node(
+            "p",
+            "muted-copy",
+            `${cue.asset_id} revision ${cue.revision} · ${cue.gain_db} dB · starts at ${cue.start_seconds}s`,
+          ));
+        }
+        details.append(eventCard);
+      }
+      details.append(button(
+        "Apply Repair",
+        "button-danger button-wide",
+        () => confirmInstalledAmbienceRepair(),
+        { disabled: ambienceRepairBusy || !preview.preview_hash },
+      ));
+      panel.append(details);
+    }
+    return panel;
+  }
+
+  async function previewInstalledAmbienceRepair() {
+    if (
+      ambienceRepairBusy
+      || !ambienceRepairAdventureId
+      || !ambienceRepairRevision
+      || !ambienceRepairFile
+    ) return;
+    ambienceRepairBusy = true;
+    ambienceRepairPreview = null;
+    ambienceRepairError = "";
+    ambienceRepairNotice = "";
+    renderProduction();
+    try {
+      const production = await readBatchJson(ambienceRepairFile);
+      ambienceRepairPreview = await api(
+        state?.production_office?.ambience_repair_preview_endpoint
+          || "api/prepared-adventures/ambience-repair/preview",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            adventure_id: ambienceRepairAdventureId,
+            revision: Number(ambienceRepairRevision),
+            production,
+            confirmed_unmixed: ambienceRepairConfirmedUnmixed,
+          }),
+        },
+      );
+    } catch (error) {
+      ambienceRepairError = formatErrorForDisplay(
+        error,
+        "The installed-story ambience preview failed.",
+      );
+    } finally {
+      ambienceRepairBusy = false;
+      renderProduction();
+    }
+  }
+
+  function confirmInstalledAmbienceRepair() {
+    if (!ambienceRepairPreview || ambienceRepairBusy) return;
+    const eventNames = ambienceRepairPreview.events
+      .map((event) => event.event_id)
+      .join(", ");
+    confirmAction({
+      icon: "warning",
+      title: "Repair installed story ambience?",
+      message: `This will atomically replace only the selected event WAVs (${eventNames}) and update their installed manifest hashes. Every event must pass the telephone-quality gate or all changes will be rolled back. The History Ledger, other adventures, The Sound Archive, and media files are not changed. This is offline and costs £0.00.`,
+      confirm: "Repair installed WAVs",
+      destructive: true,
+      onConfirm: async () => {
+        ambienceRepairBusy = true;
+        ambienceRepairError = "";
+        try {
+          const production = await readBatchJson(ambienceRepairFile);
+          const result = await api(
+            state?.production_office?.ambience_repair_apply_endpoint
+              || "api/prepared-adventures/ambience-repair/apply",
+            {
+              method: "POST",
+              body: JSON.stringify({
+                adventure_id: ambienceRepairAdventureId,
+                revision: Number(ambienceRepairRevision),
+                production,
+                confirmed_unmixed: ambienceRepairConfirmedUnmixed,
+                preview_hash: ambienceRepairPreview.preview_hash,
+              }),
+            },
+          );
+          ambienceRepairPreview = null;
+          ambienceRepairNotice = (
+            `Repair completed for ${result.updated_events.join(", ")}. `
+            + (result.report
+              ? `Offline report saved as ${result.report}.`
+              : "The repair report could not be saved; check local storage diagnostics.")
+          );
+        } catch (error) {
+          ambienceRepairError = formatErrorForDisplay(
+            error,
+            "The installed-story ambience repair failed.",
+          );
+          throw error;
+        } finally {
+          ambienceRepairBusy = false;
+          renderProduction();
+        }
+      },
+    });
   }
 
   function renderBatchProduction() {
