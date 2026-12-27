@@ -1522,6 +1522,9 @@
     if (isPlayerPage(currentPage) && !isPlayerPage(page) && page !== "keypad") {
       pauseForNavigation();
     }
+    if (currentPage === "production" && page !== "production") {
+      stopBatchProgressPolling();
+    }
     if (page === "production" && currentPage !== "production") {
       clearStudioPackCache();
     }
@@ -1824,21 +1827,23 @@
     updateRewindButton();
   });
 
-  document.addEventListener("visibilitychange", () => {
+  function handleVisibilityChange() {
     if (document.hidden) {
-      clearTimeout(batchPollingTimer);
-      batchPollingTimer = null;
-      batchPollingController?.abort();
-      batchPollingController = null;
+      stopBatchProgressPolling();
     } else if (currentPage === "production") {
-      batchPollingController?.abort();
-      batchPollingController = null;
+      stopBatchProgressPolling();
       scheduleBatchProgress();
     }
     if (document.hidden && !audio.paused && !audio.ended) {
       audio.dataset.interrupted = "true";
     } else if (!document.hidden && !audio.paused && !audio.ended) {
       void requestStoryWakeLock();
+    }
+  }
+  document.addEventListener("visibilitychange", handleVisibilityChange);
+  window.addEventListener("online", () => {
+    if (currentPage === "production" && !document.hidden) {
+      scheduleBatchProgress();
     }
   });
   window.addEventListener("pagehide", releaseStoryWakeLock);
@@ -1876,6 +1881,13 @@
       audio.dataset.interrupted = "true";
       audio.pause();
     }
+  }
+
+  function stopBatchProgressPolling() {
+    clearTimeout(batchPollingTimer);
+    batchPollingTimer = null;
+    batchPollingController?.abort();
+    batchPollingController = null;
   }
 
   async function render() {
@@ -7028,8 +7040,10 @@
     ) return;
     clearTimeout(batchPollingTimer);
     batchPollingTimer = setTimeout(async () => {
+      batchPollingTimer = null;
       const jobId = batchJob?.job_id;
-      if (!jobId || currentPage !== "production") return;
+      if (!jobId || currentPage !== "production" || document.hidden) return;
+      batchPollingController?.abort();
       const controller = typeof AbortController === "function"
         ? new AbortController()
         : null;
@@ -7040,6 +7054,7 @@
           controller ? { signal: controller.signal } : {},
         );
         if (batchJob?.job_id !== jobId) return;
+        batchError = "";
         rememberBatchJob(progress);
         if (currentPage === "production") renderProduction();
       } catch (error) {
@@ -7339,6 +7354,9 @@
 
   window.addEventListener("popstate", () => {
     const target = currentPageFromHash();
+    if (currentPage === "production" && target.page !== "production") {
+      stopBatchProgressPolling();
+    }
     if (target.page === "production" && currentPage !== "production") {
       clearStudioPackCache();
     }
@@ -7352,6 +7370,9 @@
   });
   window.addEventListener("hashchange", () => {
     const target = currentPageFromHash();
+    if (currentPage === "production" && target.page !== "production") {
+      stopBatchProgressPolling();
+    }
     if (target.page === "production" && currentPage !== "production") {
       clearStudioPackCache();
     }

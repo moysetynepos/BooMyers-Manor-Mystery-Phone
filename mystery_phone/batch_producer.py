@@ -7821,7 +7821,6 @@ class BatchProducer:
                     ) + sum(
                         1 for item in descriptor["music"]
                         if item.get("music_cache")
-                        or item.get("in_plan_cache_hit")
                     ),
                     "warnings": len(descriptor.get("warnings", [])),
                     "started_at": time.time(),
@@ -8318,14 +8317,14 @@ class BatchProducer:
                 cue.get("prompt"),
                 duration,
             )
+            if completed_item(item_key):
+                resolved_music_keys.add(synthesis_key)
+                continue
             if synthesis_key in seen_music_keys:
                 if synthesis_key in resolved_music_keys:
                     cached_items += 1
                 continue
             seen_music_keys.add(synthesis_key)
-            if completed_item(item_key):
-                resolved_music_keys.add(synthesis_key)
-                continue
             music_cache = _music_cache_reference(
                 descriptor,
                 cue,
@@ -8712,16 +8711,19 @@ class BatchProducer:
                 cue,
                 cue_index,
             )
-            audio = None
-            key_sha256 = (
-                cache_ref.get("key_sha256")
-                if isinstance(cache_ref, dict)
-                else self._music_cache_key(
-                    cue.get("model"),
-                    cue.get("prompt"),
-                    duration,
-                )
+            computed_key = self._music_cache_key(
+                cue.get("model"),
+                cue.get("prompt"),
+                duration,
             )
+            key_sha256 = cue.get("synthesis_key_sha256")
+            if not isinstance(key_sha256, str) or key_sha256 != computed_key:
+                key_sha256 = computed_key
+            audio = None
+            if isinstance(cache_ref, dict):
+                key_sha256 = cache_ref.get("key_sha256")
+            if not isinstance(key_sha256, str) or key_sha256 != computed_key:
+                key_sha256 = computed_key
             if isinstance(cache_ref, dict):
                 cached = self._read_music_cache(
                     key_sha256,
@@ -11409,6 +11411,15 @@ class BatchProducer:
         return descriptor
 
     def _save_job(self, job):
+        if job.get("status") in {"completed", "needs_review"}:
+            job.setdefault("finished_at", time.time())
+        elif job.get("status") in {
+            "failed",
+            "billing_uncertain",
+            "cancelled",
+            "paused",
+        }:
+            job.setdefault("stopped_at", time.time())
         with self._checkpoint_lock:
             job["updated_at"] = time.time()
             _atomic_write(
@@ -12112,6 +12123,8 @@ class BatchProducer:
                 return
             if event == "connect_attempt":
                 in_flight["connect_attempted_at"] = timestamp
+                in_flight["model"] = model
+                in_flight["item_kind"] = item_kind
             elif event == "request_sent":
                 in_flight["request_sent_at"] = timestamp
             elif event == "failed":
@@ -12269,19 +12282,31 @@ class BatchProducer:
                     )
                 audio = cached_music["audio"]
             elif audio is None:
-                audio = self._get_or_create_audio(
-                    job,
-                    descriptor,
-                    item_key,
-                    cue.get("model"),
-                    cue.get("prompt"),
-                    None,
+                cached_music = self._read_music_cache(
+                    synthesis_key,
+                    model=cue.get("model"),
+                    prompt=cue.get("prompt"),
                     duration=cue.get(
                         "synthesis_duration_seconds",
                         cue.get("duration_seconds"),
                     ),
-                    job_provider=job_provider,
                 )
+                if cached_music is not None:
+                    audio = cached_music["audio"]
+                else:
+                    audio = self._get_or_create_audio(
+                        job,
+                        descriptor,
+                        item_key,
+                        cue.get("model"),
+                        cue.get("prompt"),
+                        None,
+                        duration=cue.get(
+                            "synthesis_duration_seconds",
+                            cue.get("duration_seconds"),
+                        ),
+                        job_provider=job_provider,
+                    )
             if audio:
                 music_audio_by_key[synthesis_key] = audio
                 self._mark_item_complete(job, item_key, total_items)
@@ -12417,6 +12442,7 @@ class BatchProducer:
         music_by_event = {event_id: [] for event_id in event_ids}
         total_items = self._item_count(descriptor)
         music_audio_by_key = {}
+        failed_music_keys = set()
         for cue_index, cue in enumerate(music):
             if self._pause_or_cancel(job):
                 return products
@@ -12431,6 +12457,15 @@ class BatchProducer:
                         cue.get("duration_seconds"),
                     ),
                 )
+                if synthesis_key in failed_music_keys:
+                    if cue.get("essential") is True:
+                        raise BatchProductionError(
+                            "essential_music_missing",
+                            "Required timed music is unavailable.",
+                            stage="mix",
+                        )
+                    job["warning_codes"].append("optional_music_missing")
+                    continue
                 audio = music_audio_by_key.get(synthesis_key)
             cache_ref = _music_cache_reference(
                 descriptor,
@@ -12491,6 +12526,8 @@ class BatchProducer:
                 ):
                     return products
             if not audio:
+                if synthesis_key is not None:
+                    failed_music_keys.add(synthesis_key)
                 if cue.get("essential") is True:
                     raise BatchProductionError(
                         "essential_music_missing",
@@ -12506,6 +12543,8 @@ class BatchProducer:
             except (OSError, BatchProductionError):
                 if cue.get("essential") is True:
                     raise
+                if synthesis_key is not None:
+                    failed_music_keys.add(synthesis_key)
                 job["warning_codes"].append("optional_music_invalid")
                 continue
             music_by_event[cue["event_id"]].append({
@@ -12528,7 +12567,6 @@ class BatchProducer:
                 "crossfade_ms": cue.get("crossfade_ms", 400),
             })
             if not cue.get("reuse"):
-                music_audio_by_key[synthesis_key] = audio
                 self._mark_item_complete(
                     job,
                     f"music:{cue_index}",

@@ -33,10 +33,19 @@ LYRIA_MODELS = frozenset({
 SUPPORTED_MODELS = TTS_MODELS | LYRIA_MODELS
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 180
-CONNECT_TIMEOUT_SECONDS = 20
+CONNECT_TIMEOUT_SECONDS = 15
 MIN_REQUEST_TIMEOUT_SECONDS = 30
 MAX_REQUEST_TIMEOUT_SECONDS = 300
 MAX_RENDERED_TTS_DIRECTION_CHARS = 4096
+
+
+def _is_positive_finite_timeout(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value) and value > 0
+    except OverflowError:
+        return False
 
 
 def render_tts_prompt(spoken_text, direction=""):
@@ -123,19 +132,23 @@ class _ProviderHTTPSConnection(http.client.HTTPSConnection):
         self._provider_request_sent = False
         self._response_timeout = (
             response_timeout
-            if isinstance(response_timeout, (int, float))
-            and not isinstance(response_timeout, bool)
-            and response_timeout > 0
+            if _is_positive_finite_timeout(response_timeout)
             else self.timeout
         )
 
     def _notify_timing(self, event):
         if callable(self._timing_callback):
-            self._timing_callback(event, time.time(), error_code=None)
+            try:
+                self._timing_callback(event, time.time(), error_code=None)
+            except Exception:
+                pass
 
     def connect(self):
         response_timeout = self._response_timeout
-        self.timeout = CONNECT_TIMEOUT_SECONDS
+        connect_timeout = CONNECT_TIMEOUT_SECONDS
+        if _is_positive_finite_timeout(response_timeout):
+            connect_timeout = min(connect_timeout, response_timeout)
+        self.timeout = connect_timeout
         try:
             self._notify_timing("connect_attempt")
             super().connect()
@@ -163,11 +176,7 @@ class _ProviderHTTPSConnection(http.client.HTTPSConnection):
         try:
             if self.sock is not None:
                 self._enable_keepalive(self.sock)
-                if (
-                    isinstance(response_timeout, (int, float))
-                    and not isinstance(response_timeout, bool)
-                    and response_timeout > 0
-                ):
+                if _is_positive_finite_timeout(response_timeout):
                     self.sock.settimeout(response_timeout)
         except OSError as error:
             self.close()
@@ -196,9 +205,14 @@ class _ProviderHTTPSConnection(http.client.HTTPSConnection):
                     continue
 
     def send(self, data):
-        if data and self._provider_connection_ready and not self._provider_request_sent:
-            self._notify_timing("request_sent")
+        if self.sock is None:
+            if self.auto_open:
+                self.connect()
+            else:
+                raise http.client.NotConnected()
+        if data and not self._provider_request_sent:
             self._provider_request_sent = True
+            self._notify_timing("request_sent")
         return super().send(data)
 
     def getresponse(self, *args, **kwargs):
@@ -996,7 +1010,7 @@ class GeminiAudioProvider:
     def _open(self, request, *, request_timing_callback=None):
         if callable(request_timing_callback):
             request._provider_timing_callback = request_timing_callback
-            request._provider_response_timeout = self.timeout_seconds
+        request._provider_response_timeout = self.timeout_seconds
         try:
             with self.opener.open(request, timeout=self.timeout_seconds) as response:
                 final = urllib.parse.urlsplit(response.geturl())

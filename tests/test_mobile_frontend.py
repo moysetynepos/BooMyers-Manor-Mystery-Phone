@@ -3883,6 +3883,126 @@ vm.runInContext(`${releaseFunction}\n${requestFunction}\n${mediaFunction}`, cont
         self.assertIn("document.addEventListener(\"visibilitychange\"", JAVASCRIPT)
         self.assertIn("window.addEventListener(\"pagehide\", releaseStoryWakeLock)", JAVASCRIPT)
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for polling tests.")
+    def test_batch_progress_polling_pauses_resumes_and_clears_errors_in_node(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+let timerCallback = null;
+let apiCalls = 0;
+let requestSignal = null;
+let rendered = 0;
+const handlers = {};
+const context = {
+  AbortController,
+  batchJob: { job_id: "a".repeat(32) },
+  batchPollingController: null,
+  batchPollingTimer: null,
+  batchError: "Progress temporarily unavailable.",
+  currentPage: "production",
+  window: {
+    addEventListener(name, callback) { handlers[name] = callback; },
+  },
+  document: {
+    hidden: true,
+    addEventListener(name, callback) { handlers[name] = callback; },
+  },
+  audio: { paused: true, ended: false, dataset: {} },
+  clearTimeout() {},
+  setTimeout(callback) {
+    timerCallback = callback;
+    return 1;
+  },
+  api(_path, options = {}) {
+    apiCalls += 1;
+    requestSignal = options.signal;
+    if (apiCalls === 1) {
+      return new Promise((resolve, reject) => {
+        requestSignal.addEventListener("abort", () => {
+          const error = new Error("aborted");
+          error.name = "AbortError";
+          reject(error);
+        });
+      });
+    }
+    return Promise.resolve({ job_id: "a".repeat(32), status: "running" });
+  },
+  rememberBatchJob(progress) { this.batchJob = progress; },
+  renderProduction() { rendered += 1; },
+  formatErrorForDisplay(error) { return error.message; },
+  requestStoryWakeLock: async () => {},
+  releaseStoryWakeLock() {},
+};
+vm.createContext(context);
+const helpers = [__STOP__, __SCHEDULE__, __VISIBILITY__].join("\n");
+vm.runInContext(
+  helpers + '\ndocument.addEventListener("visibilitychange", handleVisibilityChange);',
+  context,
+);
+
+(async () => {
+  context.scheduleBatchProgress();
+  assert.equal(timerCallback, null, "hidden pages do not schedule progress polls");
+
+  context.document.hidden = false;
+  handlers.visibilitychange();
+  const racedTimer = timerCallback;
+  assert.equal(typeof racedTimer, "function");
+  context.document.hidden = true;
+  await racedTimer();
+  assert.equal(apiCalls, 0, "the timer rechecks visibility before fetching");
+
+  context.document.hidden = false;
+  handlers.visibilitychange();
+  const firstPoll = timerCallback();
+  await Promise.resolve();
+  assert.equal(apiCalls, 1);
+  assert.ok(requestSignal);
+  context.document.hidden = true;
+  handlers.visibilitychange();
+  assert.equal(requestSignal.aborted, true, "hiding aborts an active request");
+  await firstPoll;
+
+  context.document.hidden = false;
+  handlers.visibilitychange();
+  await timerCallback();
+  assert.equal(apiCalls, 2, "visible pages resume with a fresh request");
+  assert.equal(context.batchError, "");
+  assert.equal(rendered, 1);
+  handlers.online();
+  assert.equal(context.batchPollingTimer, 1, "network recovery schedules a fresh poll");
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        source = source.replace(
+            "__STOP__",
+    json.dumps(_function_source("stopBatchProgressPolling")),
+        ).replace(
+            "__SCHEDULE__",
+    json.dumps(_function_source("scheduleBatchProgress")),
+        ).replace(
+            "__VISIBILITY__",
+    json.dumps(_function_source("handleVisibilityChange")),
+        )
+        with tempfile.TemporaryDirectory(prefix="boomyers-polling-test-") as directory:
+            script_path = Path(directory) / "polling-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('window.addEventListener("online"', JAVASCRIPT)
+        self.assertIn(
+            "stopBatchProgressPolling()",
+            _function_source("goto"),
+        )
+
     def test_production_office_exposes_spoiler_free_puzzle_history_download(self):
         production = _function_source("renderProduction")
         self.assertIn("Export Adventure & Puzzle History (JSON)", production)
