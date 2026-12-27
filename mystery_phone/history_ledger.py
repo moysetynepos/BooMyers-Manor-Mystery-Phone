@@ -1601,9 +1601,13 @@ def variety_advisories(draft, entries, *, now=None, audio_script=None):
         )
         stage_count = len(stages)
         draft_mechanics = [
-            mechanic
-            for mechanic in draft_entry["puzzle_mechanic_ids"]
-            if isinstance(mechanic, str) and mechanic.strip()
+            stage.get("puzzle_mechanic_id")
+            for stage in stages
+            if (
+                isinstance(stage, dict)
+                and isinstance(stage.get("puzzle_mechanic_id"), str)
+                and stage["puzzle_mechanic_id"].strip()
+            )
         ]
         mechanic_counts = Counter(
             mechanic.casefold() for mechanic in draft_mechanics
@@ -1708,7 +1712,11 @@ def variety_advisories(draft, entries, *, now=None, audio_script=None):
             if count > 1
         )
         missing_families = max(0, stage_count - len(draft_families))
-        if stage_count <= 11 and missing_families:
+        if stage_count == 0:
+            advisories.append(
+                "Puzzle-family overlap: FAIL — no stages to check."
+            )
+        elif stage_count <= 11 and missing_families:
             family_issues = []
             if missing_families:
                 family_issues.append(

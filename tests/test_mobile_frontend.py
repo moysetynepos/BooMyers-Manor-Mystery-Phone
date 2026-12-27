@@ -3934,9 +3934,10 @@ const context = {
   releaseStoryWakeLock() {},
 };
 vm.createContext(context);
-const helpers = [__STOP__, __SCHEDULE__, __VISIBILITY__].join("\n");
+const helpers = [__STOP__, __SCHEDULE__, __VISIBILITY__, __ONLINE__].join("\n");
 vm.runInContext(
-  helpers + '\ndocument.addEventListener("visibilitychange", handleVisibilityChange);',
+  helpers + '\ndocument.addEventListener("visibilitychange", handleVisibilityChange);'
+    + '\nwindow.addEventListener("online", handleOnline);',
   context,
 );
 
@@ -3985,6 +3986,9 @@ vm.runInContext(
         ).replace(
             "__VISIBILITY__",
     json.dumps(_function_source("handleVisibilityChange")),
+        ).replace(
+            "__ONLINE__",
+    json.dumps(_function_source("handleOnline")),
         )
         with tempfile.TemporaryDirectory(prefix="boomyers-polling-test-") as directory:
             script_path = Path(directory) / "polling-test.js"

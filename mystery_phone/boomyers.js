@@ -1841,11 +1841,12 @@
     }
   }
   document.addEventListener("visibilitychange", handleVisibilityChange);
-  window.addEventListener("online", () => {
+  function handleOnline() {
     if (currentPage === "production" && !document.hidden) {
       scheduleBatchProgress();
     }
-  });
+  }
+  window.addEventListener("online", handleOnline);
   window.addEventListener("pagehide", releaseStoryWakeLock);
 
   function updatePlaybackPosition() {

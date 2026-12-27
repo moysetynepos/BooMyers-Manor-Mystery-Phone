@@ -1104,11 +1104,16 @@ class HistoryLedgerHelperTests(unittest.TestCase):
             "duplicate-mechanics",
             mechanics=("same_mechanic", "SAME_MECHANIC", "fresh_mechanic"),
         )
+        exact_duplicate = _story(
+            "exact-duplicate-mechanics",
+            mechanics=("same_mechanic", "same_mechanic", "fresh_mechanic"),
+        )
 
         for draft, expected in (
             (missing, "missing puzzle_mechanic_id values"),
             (no_stages, "no stages to check"),
             (duplicate, "within-story duplicate mechanic IDs"),
+            (exact_duplicate, "within-story duplicate mechanic IDs"),
         ):
             with self.subTest(adventure_id=draft["adventure_id"]):
                 advisories, _collisions = history_ledger.variety_advisories(
@@ -1120,6 +1125,23 @@ class HistoryLedgerHelperTests(unittest.TestCase):
                 self.assertIn("Puzzle mechanics: FAIL", combined)
                 self.assertIn(expected, combined)
                 self.assertNotIn("Puzzle mechanics: PASS", combined)
+
+    def test_zero_stage_draft_fails_puzzle_family_check(self):
+        draft = _story(
+            "zero-stage-family-check",
+            families=(),
+            mechanics=(),
+        )
+
+        advisories, _collisions = history_ledger.variety_advisories(
+            draft,
+            [],
+            now=NOW,
+        )
+
+        combined = "\n".join(advisories)
+        self.assertIn("Puzzle-family overlap: FAIL — no stages to check.", combined)
+        self.assertNotIn("Puzzle-family overlap: PASS", combined)
 
     def test_repeated_puzzle_families_fail_without_history(self):
         duplicate = _story(

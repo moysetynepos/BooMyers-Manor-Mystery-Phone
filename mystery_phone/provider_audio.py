@@ -247,7 +247,10 @@ class _ProviderHTTPSHandler(urllib.request.HTTPSHandler):
 
 def _notify_request_timing(callback, event, error_code=None):
     if callable(callback):
-        callback(event, time.time(), error_code=error_code)
+        try:
+            callback(event, time.time(), error_code=error_code)
+        except Exception:
+            pass
 
 
 def _definite_pre_send_failure(error):

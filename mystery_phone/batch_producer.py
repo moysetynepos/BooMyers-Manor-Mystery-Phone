@@ -8318,6 +8318,7 @@ class BatchProducer:
                 duration,
             )
             if completed_item(item_key):
+                seen_music_keys.add(synthesis_key)
                 resolved_music_keys.add(synthesis_key)
                 continue
             if synthesis_key in seen_music_keys:
@@ -8697,6 +8698,7 @@ class BatchProducer:
                     ))
                 turn_index += 1
 
+        missing_music_keys = set()
         for cue_index, cue in enumerate(descriptor.get("music", [])):
             if not isinstance(cue, dict) or cue.get("reuse"):
                 continue
@@ -8771,7 +8773,9 @@ class BatchProducer:
                 mark_verified(item_key, audio, cache_signature)
             else:
                 fingerprint_item(item_key, None)
-                remaining_request_keys.add(("music", key_sha256))
+                if key_sha256 not in missing_music_keys:
+                    missing_music_keys.add(key_sha256)
+                    remaining_request_keys.add(("music", key_sha256))
 
         if total_pieces != self._item_count(descriptor):
             raise BatchProductionError(
