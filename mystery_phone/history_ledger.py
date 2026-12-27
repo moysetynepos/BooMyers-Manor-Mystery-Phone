@@ -3,6 +3,7 @@
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 import hashlib
+from itertools import combinations
 import math
 import re
 
@@ -1585,45 +1586,230 @@ def variety_advisories(draft, entries, *, now=None, audio_script=None):
                 + "."
             )
 
-        recent_mechanics = {
-            mechanic
-            for entry in recent
-            for mechanic in entry.get("puzzle_mechanic_ids", [])
-        }
-        repeated_mechanics = [
-            mechanic for mechanic in draft_entry["puzzle_mechanic_ids"]
-            if mechanic in recent_mechanics
+        recent_mechanic_stories = {}
+        for story_index, entry in enumerate(recent, start=1):
+            for mechanic in entry.get("puzzle_mechanic_ids", []):
+                if isinstance(mechanic, str) and mechanic.strip():
+                    recent_mechanic_stories.setdefault(
+                        mechanic.casefold(), set()
+                    ).add(story_index)
+        stages = (
+            draft.get("case", {}).get("stages", [])
+            if isinstance(draft.get("case"), dict)
+            and isinstance(draft.get("case", {}).get("stages"), list)
+            else []
+        )
+        stage_count = len(stages)
+        draft_mechanics = [
+            stage.get("puzzle_mechanic_id")
+            for stage in stages
+            if (
+                isinstance(stage, dict)
+                and isinstance(stage.get("puzzle_mechanic_id"), str)
+                and stage["puzzle_mechanic_id"].strip()
+            )
         ]
-        if repeated_mechanics:
+        mechanic_counts = Counter(
+            mechanic.casefold() for mechanic in draft_mechanics
+        )
+        duplicate_mechanics = list(dict.fromkeys(
+            mechanic for mechanic in draft_mechanics
+            if mechanic_counts[mechanic.casefold()] > 1
+        ))
+        repeated_mechanics = list(dict.fromkeys(
+            mechanic for mechanic in draft_mechanics
+            if mechanic.casefold() in recent_mechanic_stories
+        ))
+        repeat_count = sum(
+            mechanic.casefold() in recent_mechanic_stories
+            for mechanic in draft_mechanics
+        )
+        missing_mechanics = max(0, stage_count - len(draft_mechanics))
+        if stage_count == 0:
+            missing_mechanics = 1
+        if (
+            repeated_mechanics
+            or duplicate_mechanics
+            or missing_mechanics
+        ):
+            failure_details = []
+            if missing_mechanics:
+                failure_details.append(
+                    "missing puzzle_mechanic_id values "
+                    + (
+                        "because the story has no stages to check"
+                        if stage_count == 0
+                        else f"on {missing_mechanics} of {stage_count} stages"
+                    )
+                )
+            if duplicate_mechanics:
+                failure_details.append(
+                    "within-story duplicate mechanic IDs: "
+                    + ", ".join(duplicate_mechanics)
+                )
+            repeat_details = []
+            for mechanic in repeated_mechanics:
+                story_titles = ", ".join(
+                    str(_redact_answer_text(
+                        recent[index - 1].get(
+                            "title",
+                            "Untitled adventure",
+                        ),
+                        recent[index - 1].get("codes_used", []),
+                    ))
+                    for index in sorted(
+                        recent_mechanic_stories[mechanic.casefold()]
+                    )
+                )
+                repeat_details.append(
+                    f"{mechanic} (recent stories: {story_titles})"
+                )
+            if repeat_details:
+                failure_details.append(
+                    "mechanic overlap detected: "
+                    + "; ".join(repeat_details)
+                    + f"; {repeat_count} repeated occurrence(s) in the "
+                    "recent cool-down window"
+                )
             advisories.append(
-                "Mechanic overlap: "
-                + ", ".join(dict.fromkeys(repeated_mechanics))
-                + " appeared in the recent cool-down window."
+                "Puzzle mechanics: FAIL — " + "; ".join(failure_details) + "."
             )
-        draft_families = set(draft_entry["puzzle_families"])
-        overlapping_stories = []
-        for entry in recent:
-            shared_families = sorted(
-                draft_families & set(entry.get("puzzle_families", []))
+        else:
+            advisories.append(
+                "Puzzle mechanics: PASS — 0 repeats in the recent "
+                f"cool-down window ({len(draft_mechanics)} mechanic IDs checked)."
             )
-            if len(shared_families) < 3:
+
+        draft_family_values = []
+        for stage in stages:
+            if not isinstance(stage, dict):
                 continue
-            family_labels = ", ".join(
-                f"{family} {PUZZLE_FAMILY_NAMES[family]}"
-                for family in shared_families
+            family = _stage_family(stage)
+            if family is not None:
+                draft_family_values.append(family)
+        draft_family_counts = Counter(draft_family_values)
+        draft_families = set(draft_family_values)
+        recent_families = [
+            set(entry.get("puzzle_families", []))
+            for entry in recent
+        ]
+
+        def family_overlap_score(families):
+            overlaps = [
+                len(families & prior_families)
+                for prior_families in recent_families
+            ]
+            max_overlap = max(overlaps, default=0)
+            return (
+                max_overlap,
+                sum(overlap >= 3 for overlap in overlaps),
+                sum(overlap == max_overlap for overlap in overlaps),
             )
-            title = _redact_answer_text(
-                entry.get("title", "Untitled adventure"),
-                entry.get("codes_used", []),
-            )
-            overlapping_stories.append(
-                f'"{title}" ({family_labels})'
-            )
-        if overlapping_stories:
+
+        repeated_families = sorted(
+            family
+            for family, count in draft_family_counts.items()
+            if count > 1
+        )
+        missing_families = max(0, stage_count - len(draft_families))
+        if stage_count == 0:
             advisories.append(
-                "Puzzle-family overlap with recent stories: "
-                + "; ".join(overlapping_stories)
-                + "."
+                "Puzzle-family overlap: FAIL — no stages to check."
+            )
+        elif stage_count <= 11 and missing_families:
+            family_issues = []
+            if missing_families:
+                family_issues.append(
+                    f"{missing_families} missing or repeated family assignment(s)"
+                )
+            if repeated_families:
+                family_issues.append(
+                    "repeated within-story families: "
+                    + ", ".join(
+                        f"{family} {PUZZLE_FAMILY_NAMES[family]}"
+                        for family in repeated_families
+                    )
+                )
+            advisories.append(
+                "Puzzle-family overlap: FAIL — "
+                + "; ".join(family_issues)
+                + "; fix within-story family coverage before comparing "
+                "recent-story overlap."
+            )
+        elif stage_count <= 11:
+            current_family_score = family_overlap_score(draft_families)
+            if current_family_score[0] >= 3:
+                best_family_score = min(
+                    (
+                        family_overlap_score(set(families))
+                        for families in combinations(range(1, 12), stage_count)
+                    ),
+                    default=(0, 0, 0),
+                )
+                if current_family_score > best_family_score:
+                    overlapping_stories = []
+                    for story_index, prior_families in enumerate(
+                        recent_families, start=1
+                    ):
+                        shared_families = sorted(
+                            draft_families & prior_families
+                        )
+                        if len(shared_families) < 3:
+                            continue
+                        family_labels = ", ".join(
+                            f"{family} {PUZZLE_FAMILY_NAMES[family]}"
+                            for family in shared_families
+                        )
+                        entry = recent[story_index - 1]
+                        story_title = _redact_answer_text(
+                            entry.get("title", "Untitled adventure"),
+                            entry.get("codes_used", []),
+                        )
+                        overlapping_stories.append(
+                            f"{story_title} ({family_labels})"
+                        )
+                    advisories.append(
+                        "Puzzle-family overlap warning: this "
+                        f"{stage_count}-stage story has a maximum overlap of "
+                        f"{current_family_score[0]}; "
+                        f"{current_family_score[1]} recent stories share at "
+                        "least 3 families, with "
+                        f"{current_family_score[2]} at that exact maximum. "
+                        "A distinct-family combination can improve this to "
+                        f"at most {best_family_score[0]}; "
+                        f"{best_family_score[1]} recent stories share at "
+                        "least 3 families, with "
+                        f"{best_family_score[2]} at that exact maximum. "
+                        "Current overlap: "
+                        + (
+                            "; ".join(overlapping_stories)
+                            if overlapping_stories
+                            else "none"
+                        )
+                        + "."
+                    )
+                else:
+                    advisories.append(
+                        "Puzzle-family overlap: PASS — this "
+                        f"{stage_count}-stage story is already at the best "
+                        "achievable overlap with the recent cooldown window "
+                        f"(maximum {best_family_score[0]}; "
+                        f"{best_family_score[1]} recent stories share at "
+                        "least 3 families; "
+                        f"{best_family_score[2]} share the exact maximum)."
+                    )
+            else:
+                advisories.append(
+                    "Puzzle-family overlap: PASS — this "
+                    f"{stage_count}-stage story has a maximum overlap of "
+                    f"{current_family_score[0]}, below the 3-family warning "
+                    "floor."
+                )
+        else:
+            advisories.append(
+                "Puzzle-family overlap: no distinct-family comparison is "
+                f"available for a {stage_count}-stage story because only "
+                "11 families exist."
             )
 
         draft_format = (

@@ -168,6 +168,7 @@
   let batchBusy = false;
   let batchJobsLoaded = false;
   let batchPollingTimer = null;
+  let batchPollingController = null;
   let ambienceRepairAdventureId = "";
   let ambienceRepairRevision = "";
   let ambienceRepairFile = null;
@@ -514,7 +515,8 @@
         ...options,
         headers,
       });
-    } catch (_error) {
+    } catch (error) {
+      if (options.signal?.aborted || error?.name === "AbortError") throw error;
       throw new Error(
         `Request to ${path.split("?")[0]} could not reach the BooMyers API. Check Home Assistant ingress connectivity and retry.`,
       );
@@ -1520,6 +1522,9 @@
     if (isPlayerPage(currentPage) && !isPlayerPage(page) && page !== "keypad") {
       pauseForNavigation();
     }
+    if (currentPage === "production" && page !== "production") {
+      stopBatchProgressPolling();
+    }
     if (page === "production" && currentPage !== "production") {
       clearStudioPackCache();
     }
@@ -1822,13 +1827,26 @@
     updateRewindButton();
   });
 
-  document.addEventListener("visibilitychange", () => {
+  function handleVisibilityChange() {
+    if (document.hidden) {
+      stopBatchProgressPolling();
+    } else if (currentPage === "production") {
+      stopBatchProgressPolling();
+      scheduleBatchProgress();
+    }
     if (document.hidden && !audio.paused && !audio.ended) {
       audio.dataset.interrupted = "true";
     } else if (!document.hidden && !audio.paused && !audio.ended) {
       void requestStoryWakeLock();
     }
-  });
+  }
+  document.addEventListener("visibilitychange", handleVisibilityChange);
+  function handleOnline() {
+    if (currentPage === "production" && !document.hidden) {
+      scheduleBatchProgress();
+    }
+  }
+  window.addEventListener("online", handleOnline);
   window.addEventListener("pagehide", releaseStoryWakeLock);
 
   function updatePlaybackPosition() {
@@ -1864,6 +1882,13 @@
       audio.dataset.interrupted = "true";
       audio.pause();
     }
+  }
+
+  function stopBatchProgressPolling() {
+    clearTimeout(batchPollingTimer);
+    batchPollingTimer = null;
+    batchPollingController?.abort();
+    batchPollingController = null;
   }
 
   async function render() {
@@ -4617,6 +4642,8 @@
               if (!selectedJob) return;
               clearTimeout(batchPollingTimer);
               batchPollingTimer = null;
+              batchPollingController?.abort();
+              batchPollingController = null;
               batchJob = selectedJob;
               batchError = "";
               renderProduction();
@@ -7007,22 +7034,41 @@
   }
 
   function scheduleBatchProgress() {
-    if (!batchJob?.job_id || currentPage !== "production") return;
+    if (
+      !batchJob?.job_id
+      || currentPage !== "production"
+      || document.hidden
+    ) return;
     clearTimeout(batchPollingTimer);
     batchPollingTimer = setTimeout(async () => {
+      batchPollingTimer = null;
       const jobId = batchJob?.job_id;
-      if (!jobId || currentPage !== "production") return;
+      if (!jobId || currentPage !== "production" || document.hidden) return;
+      batchPollingController?.abort();
+      const controller = typeof AbortController === "function"
+        ? new AbortController()
+        : null;
+      batchPollingController = controller;
       try {
-        const progress = await api(`api/batch-production/jobs/${jobId}/progress`);
+        const progress = await api(
+          `api/batch-production/jobs/${jobId}/progress`,
+          controller ? { signal: controller.signal } : {},
+        );
         if (batchJob?.job_id !== jobId) return;
+        batchError = "";
         rememberBatchJob(progress);
         if (currentPage === "production") renderProduction();
       } catch (error) {
+        if (controller?.signal.aborted || error?.name === "AbortError" || document.hidden) return;
         batchError = formatErrorForDisplay(
           error,
           "Batch progress is temporarily unavailable.",
         );
         if (currentPage === "production") renderProduction();
+      } finally {
+        if (batchPollingController === controller) {
+          batchPollingController = null;
+        }
       }
     }, 1000);
   }
@@ -7309,6 +7355,9 @@
 
   window.addEventListener("popstate", () => {
     const target = currentPageFromHash();
+    if (currentPage === "production" && target.page !== "production") {
+      stopBatchProgressPolling();
+    }
     if (target.page === "production" && currentPage !== "production") {
       clearStudioPackCache();
     }
@@ -7322,6 +7371,9 @@
   });
   window.addEventListener("hashchange", () => {
     const target = currentPageFromHash();
+    if (currentPage === "production" && target.page !== "production") {
+      stopBatchProgressPolling();
+    }
     if (target.page === "production" && currentPage !== "production") {
       clearStudioPackCache();
     }

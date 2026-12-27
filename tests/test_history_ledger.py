@@ -944,8 +944,10 @@ class HistoryLedgerHelperTests(unittest.TestCase):
         combined = "\n".join(advisories + collisions)
         self.assertIn("Overused recent voices", combined)
         self.assertIn("least-used voices", combined)
-        self.assertIn("Mechanic overlap", combined)
-        self.assertIn('Puzzle-family overlap with recent stories: "Title recent-prior-0"', combined)
+        self.assertIn("Puzzle mechanics: FAIL", combined)
+        self.assertIn("mechanic overlap", combined)
+        self.assertIn("recent stories", combined)
+        self.assertIn("Puzzle-family overlap warning", combined)
         self.assertIn("1 Wordplay & Keypad Letters", combined)
         suggestion_text = next(
             warning for warning in advisories
@@ -959,6 +961,7 @@ class HistoryLedgerHelperTests(unittest.TestCase):
         self.assertNotIn("Stage 5 reuses a 4-digit code", combined)
         self.assertNotIn("4444", combined)
         self.assertNotIn("1234", combined)
+        self.assertNotIn("recent story 1", combined)
 
         special = {**draft, "event_kind": "special"}
         special_advisories, special_collisions = history_ledger.variety_advisories(
@@ -972,6 +975,238 @@ class HistoryLedgerHelperTests(unittest.TestCase):
                 special, (NOW - timedelta(days=1)).isoformat()
             )
         )
+
+    def test_fresh_mechanics_and_mathematically_optimal_family_overlap_pass(self):
+        recent_families = tuple(range(1, 11))
+        entries = [
+            history_ledger.entry_from_adventure(
+                _story(
+                    f"recent-wide-{index}",
+                    families=recent_families,
+                    mechanics=tuple(
+                        f"recent_mechanic_{index}_{stage}"
+                        for stage in range(10)
+                    ),
+                    codes=tuple(f"{index * 100 + stage:04d}" for stage in range(10)),
+                ),
+                (NOW - timedelta(days=index + 1)).isoformat(),
+            )
+            for index in range(2)
+        ]
+        draft = _story(
+            "optimal-wide-draft",
+            families=(1, 2, 3, 4, 5, 11),
+            mechanics=tuple(f"fresh_mechanic_{stage}" for stage in range(6)),
+            codes=tuple(f"{9000 + stage:04d}" for stage in range(6)),
+        )
+
+        advisories, _collisions = history_ledger.variety_advisories(
+            draft,
+            entries,
+            now=NOW,
+        )
+
+        combined = "\n".join(advisories)
+        self.assertIn("Puzzle mechanics: PASS", combined)
+        self.assertIn("0 repeats", combined)
+        self.assertIn("already at the best achievable overlap", combined)
+        self.assertNotIn("Puzzle-family overlap warning", combined)
+
+    def test_two_family_overlap_is_always_below_the_warning_floor(self):
+        recent = history_ledger.entry_from_adventure(
+            _story("two-family-recent", families=(1, 2)),
+            (NOW - timedelta(days=1)).isoformat(),
+        )
+        draft = _story(
+            "two-family-draft",
+            families=(1, 2, 3),
+            mechanics=("fresh_one", "fresh_two", "fresh_three"),
+        )
+
+        advisories, _collisions = history_ledger.variety_advisories(
+            draft,
+            [recent],
+            now=NOW,
+        )
+
+        combined = "\n".join(advisories)
+        self.assertIn("Puzzle-family overlap: PASS", combined)
+        self.assertIn("below the 3-family warning floor", combined)
+        self.assertNotIn("Puzzle-family overlap warning", combined)
+
+    def test_six_stage_overlap_tie_breaker_counts_high_overlaps(self):
+        recent_family_sets = (
+            (1, 2, 3),
+            (1, 2, 3),
+            (1, 4, 5),
+            (2, 4, 6),
+            (3, 5, 6),
+            (1, 7),
+            (1, 7),
+            (4, 5, 6, 7, 8, 9, 10, 11),
+        )
+        entries = [
+            history_ledger.entry_from_adventure(
+                _story(
+                    f"tie-recent-{index}",
+                    families=families,
+                    mechanics=(f"recent_{index}_a", f"recent_{index}_b", f"recent_{index}_c"),
+                    codes=tuple(f"{index * 100 + stage:04d}" for stage in range(3)),
+                ),
+                (NOW - timedelta(days=index + 1)).isoformat(),
+            )
+            for index, families in enumerate(recent_family_sets)
+        ]
+        fresh_mechanics = tuple(f"fresh_{index}" for index in range(6))
+        bad_draft = _story(
+            "tie-bad-draft",
+            families=(1, 2, 3, 4, 5, 6),
+            mechanics=fresh_mechanics,
+            codes=tuple(f"{9000 + index:04d}" for index in range(6)),
+        )
+        optimal_draft = _story(
+            "tie-optimal-draft",
+            families=(1, 2, 3, 7, 8, 9),
+            mechanics=fresh_mechanics,
+            codes=tuple(f"{9100 + index:04d}" for index in range(6)),
+        )
+
+        bad_advisories, _ = history_ledger.variety_advisories(
+            bad_draft,
+            entries,
+            now=NOW,
+        )
+        optimal_advisories, _ = history_ledger.variety_advisories(
+            optimal_draft,
+            entries,
+            now=NOW,
+        )
+
+        bad_result = "\n".join(bad_advisories)
+        optimal_result = "\n".join(optimal_advisories)
+        self.assertIn("Puzzle-family overlap warning", bad_result)
+        self.assertIn("6 recent stories share at least 3 families", bad_result)
+        self.assertIn("3 recent stories share at least 3 families", bad_result)
+        self.assertIn("Puzzle-family overlap: PASS", optimal_result)
+        self.assertNotIn("Puzzle-family overlap warning", optimal_result)
+
+    def test_missing_and_duplicate_puzzle_mechanics_fail_without_history(self):
+        missing = _story(
+            "missing-mechanics",
+            mechanics=("mechanic_one", "", "mechanic_three"),
+        )
+        no_stages = _story(
+            "no-mechanics-no-stages",
+            families=(),
+            mechanics=(),
+        )
+        duplicate = _story(
+            "duplicate-mechanics",
+            mechanics=("same_mechanic", "SAME_MECHANIC", "fresh_mechanic"),
+        )
+        exact_duplicate = _story(
+            "exact-duplicate-mechanics",
+            mechanics=("same_mechanic", "same_mechanic", "fresh_mechanic"),
+        )
+
+        for draft, expected in (
+            (missing, "missing puzzle_mechanic_id values"),
+            (no_stages, "no stages to check"),
+            (duplicate, "within-story duplicate mechanic IDs"),
+            (exact_duplicate, "within-story duplicate mechanic IDs"),
+        ):
+            with self.subTest(adventure_id=draft["adventure_id"]):
+                advisories, _collisions = history_ledger.variety_advisories(
+                    draft,
+                    [],
+                    now=NOW,
+                )
+                combined = "\n".join(advisories)
+                self.assertIn("Puzzle mechanics: FAIL", combined)
+                self.assertIn(expected, combined)
+                self.assertNotIn("Puzzle mechanics: PASS", combined)
+
+    def test_zero_stage_draft_fails_puzzle_family_check(self):
+        draft = _story(
+            "zero-stage-family-check",
+            families=(),
+            mechanics=(),
+        )
+
+        advisories, _collisions = history_ledger.variety_advisories(
+            draft,
+            [],
+            now=NOW,
+        )
+
+        combined = "\n".join(advisories)
+        self.assertIn("Puzzle-family overlap: FAIL — no stages to check.", combined)
+        self.assertNotIn("Puzzle-family overlap: PASS", combined)
+
+    def test_repeated_puzzle_families_fail_without_history(self):
+        duplicate = _story(
+            "duplicate-families",
+            families=(1, 1, 2),
+            mechanics=("fresh_one", "fresh_two", "fresh_three"),
+        )
+        missing = _story(
+            "missing-family",
+            mechanics=("fresh_one", "fresh_two", "fresh_three"),
+        )
+        missing_stage = missing["case"]["stages"][2]
+        missing_stage.pop("puzzle_family")
+        missing_stage.pop("puzzle_mechanic_id")
+        missing_stage["puzzle_style"] = ""
+
+        for draft, expected in (
+            (duplicate, "repeated within-story families"),
+            (missing, "missing or repeated family assignment(s)"),
+        ):
+            with self.subTest(adventure_id=draft["adventure_id"]):
+                advisories, _collisions = history_ledger.variety_advisories(
+                    draft,
+                    [],
+                    now=NOW,
+                )
+                combined = "\n".join(advisories)
+                self.assertIn("Puzzle-family overlap: FAIL", combined)
+                self.assertIn(expected, combined)
+                self.assertNotIn(
+                    "already at the best achievable overlap",
+                    combined,
+                )
+
+    def test_variety_failures_show_redacted_recent_story_titles(self):
+        recent_story = _story(
+            "redacted-recent-title",
+            families=(1, 2, 3),
+            mechanics=("shared_mechanic", "recent_two", "recent_three"),
+            codes=("1234", "2345", "3456"),
+        )
+        recent_story["metadata"]["title"] = "Title contains 1234"
+        recent_entry = history_ledger.entry_from_adventure(
+            recent_story,
+            (NOW - timedelta(days=1)).isoformat(),
+        )
+        draft = _story(
+            "redacted-title-draft",
+            families=(1, 2, 3),
+            mechanics=("shared_mechanic", "fresh_two", "fresh_three"),
+            codes=("9001", "9002", "9003"),
+        )
+
+        advisories, _collisions = history_ledger.variety_advisories(
+            draft,
+            [recent_entry],
+            now=NOW,
+        )
+
+        combined = "\n".join(advisories)
+        self.assertIn("Puzzle mechanics: FAIL", combined)
+        self.assertIn("Puzzle-family overlap warning", combined)
+        self.assertIn("Title contains [answer withheld]", combined)
+        self.assertNotIn("recent story 1", combined)
+        self.assertNotIn("1234", combined)
 
     def test_variety_voice_floor_adapts_to_balanced_library_growth(self):
         entries = []

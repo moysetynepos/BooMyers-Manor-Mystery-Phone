@@ -1,5 +1,11 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.64
+
+- Make puzzle-variety results explicit and fair, reuse identical music cues,
+  strengthen Google request connection handling, recover mobile progress
+  polling after sleep, and report clean recovery state with UTC timings.
+
 ## 0.1.63
 
 - Release retired four-digit answer restrictions and route Telephone controls
