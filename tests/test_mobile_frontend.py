@@ -3060,6 +3060,7 @@ const context = {
   batchBusy: false,
   batchJobsLoaded: true,
   batchPollingTimer: null,
+  batchPollingController: null,
   currentPage: "production",
   importSavedPackage: () => {},
   verifyAndContinueBatchJob: () => {},

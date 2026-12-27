@@ -944,8 +944,10 @@ class HistoryLedgerHelperTests(unittest.TestCase):
         combined = "\n".join(advisories + collisions)
         self.assertIn("Overused recent voices", combined)
         self.assertIn("least-used voices", combined)
-        self.assertIn("Mechanic overlap", combined)
-        self.assertIn('Puzzle-family overlap with recent stories: "Title recent-prior-0"', combined)
+        self.assertIn("Puzzle mechanics: FAIL", combined)
+        self.assertIn("mechanic overlap", combined)
+        self.assertIn("recent stories", combined)
+        self.assertIn("Puzzle-family overlap warning", combined)
         self.assertIn("1 Wordplay & Keypad Letters", combined)
         suggestion_text = next(
             warning for warning in advisories
@@ -959,6 +961,7 @@ class HistoryLedgerHelperTests(unittest.TestCase):
         self.assertNotIn("Stage 5 reuses a 4-digit code", combined)
         self.assertNotIn("4444", combined)
         self.assertNotIn("1234", combined)
+        self.assertNotIn("Title recent-prior-0", combined)
 
         special = {**draft, "event_kind": "special"}
         special_advisories, special_collisions = history_ledger.variety_advisories(
@@ -972,6 +975,42 @@ class HistoryLedgerHelperTests(unittest.TestCase):
                 special, (NOW - timedelta(days=1)).isoformat()
             )
         )
+
+    def test_fresh_mechanics_and_mathematically_optimal_family_overlap_pass(self):
+        recent_families = tuple(range(1, 11))
+        entries = [
+            history_ledger.entry_from_adventure(
+                _story(
+                    f"recent-wide-{index}",
+                    families=recent_families,
+                    mechanics=tuple(
+                        f"recent_mechanic_{index}_{stage}"
+                        for stage in range(10)
+                    ),
+                    codes=tuple(f"{index * 100 + stage:04d}" for stage in range(10)),
+                ),
+                (NOW - timedelta(days=index + 1)).isoformat(),
+            )
+            for index in range(2)
+        ]
+        draft = _story(
+            "optimal-wide-draft",
+            families=(1, 2, 3, 4, 5, 11),
+            mechanics=tuple(f"fresh_mechanic_{stage}" for stage in range(6)),
+            codes=tuple(f"{9000 + stage:04d}" for stage in range(6)),
+        )
+
+        advisories, _collisions = history_ledger.variety_advisories(
+            draft,
+            entries,
+            now=NOW,
+        )
+
+        combined = "\n".join(advisories)
+        self.assertIn("Puzzle mechanics: PASS", combined)
+        self.assertIn("0 repeats", combined)
+        self.assertIn("already at the best achievable overlap", combined)
+        self.assertNotIn("Puzzle-family overlap warning", combined)
 
     def test_variety_voice_floor_adapts_to_balanced_library_growth(self):
         entries = []

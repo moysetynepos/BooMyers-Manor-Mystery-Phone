@@ -1733,6 +1733,10 @@ def _safe_job(job):
         "reused_count",
         "warnings",
         "started_at",
+        "continuation_timestamps",
+        "finished_at",
+        "stopped_at",
+        "provider_request_diagnostics",
         "updated_at",
         "report_available",
         "package_available",
@@ -1761,6 +1765,7 @@ def _safe_job(job):
                 "stop_reason_detail",
                 "interrupted_item_label",
                 "billing_may_have_occurred",
+                "stopped_at",
             )
             if key in prior_stop
         }
@@ -1774,6 +1779,23 @@ def _safe_job(job):
 
 def _nonnegative_count(value):
     return value if type(value) is int and value >= 0 else 0
+
+
+def _format_utc_timestamp(value):
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+    ):
+        return "unavailable"
+    try:
+        return (
+            datetime.fromtimestamp(value, timezone.utc)
+            .isoformat(timespec="milliseconds")
+            .replace("+00:00", "Z")
+        )
+    except (OverflowError, OSError, ValueError):
+        return "unavailable"
 
 
 def _job_progress_message(job):
@@ -3251,6 +3273,7 @@ class BatchProducer:
 
         music_plan = []
         music_cache_by_cue = {}
+        planned_music_cache_keys = set()
         for cue_index, cue in enumerate(music):
             if not isinstance(cue, dict) or set(cue) - {
                 "event_id",
@@ -3494,14 +3517,19 @@ class BatchProducer:
                 duration=synthesis_duration,
                 include_audio=False,
             )
+            in_plan_cache_hit = False
             if cached_music is not None:
                 counts[model]["reuse"] += 1
                 music_cache_by_cue[str(cue_index)] = {
                     "key_sha256": cache_key,
                     "content_sha256": cached_music["content_sha256"],
                 }
+            elif cache_key in planned_music_cache_keys:
+                counts[model]["reuse"] += 1
+                in_plan_cache_hit = True
             else:
                 counts[model]["billable"] += 1
+                planned_music_cache_keys.add(cache_key)
                 if (
                     (self.music_cache_root / f"{cache_key}.json").exists()
                     or (self.music_cache_root / f"{cache_key}.wav").exists()
@@ -3515,6 +3543,8 @@ class BatchProducer:
                 "cue_type": cue_type,
                 "model": model,
                 "prompt": prompt,
+                "synthesis_key_sha256": cache_key,
+                "in_plan_cache_hit": in_plan_cache_hit,
                 "reuse": False,
                 "essential": cue.get("essential") is True,
                 "gain_db": gain,
@@ -3958,6 +3988,19 @@ class BatchProducer:
             )
         preflight_warnings = list(dict.fromkeys(preflight_warnings))
         if history_lookup_warning:
+            variety_warnings = [
+                warning
+                for warning in variety_warnings
+                if not warning.startswith((
+                    "Puzzle mechanics:",
+                    "Puzzle-family overlap:",
+                    "Puzzle-family overlap warning:",
+                ))
+            ]
+            variety_warnings.extend([
+                "Puzzle mechanics: FAIL — the recent History Ledger could not be checked.",
+                "Puzzle-family overlap: not evaluated because the recent History Ledger could not be checked.",
+            ])
             variety_warnings.append(
                 "The local history ledger could not be checked for variety or code collisions. "
                 "Refresh History after storage is healthy and check this draft again."
@@ -7778,6 +7821,7 @@ class BatchProducer:
                     ) + sum(
                         1 for item in descriptor["music"]
                         if item.get("music_cache")
+                        or item.get("in_plan_cache_hit")
                     ),
                     "warnings": len(descriptor.get("warnings", [])),
                     "started_at": time.time(),
@@ -8259,11 +8303,28 @@ class BatchProducer:
                 else:
                     remaining_speech += 1
 
+        seen_music_keys = set()
+        resolved_music_keys = set()
         for cue_index, cue in enumerate(descriptor.get("music", [])):
             if not isinstance(cue, dict) or cue.get("reuse"):
                 continue
             item_key = f"music:{cue_index}"
+            duration = cue.get(
+                "synthesis_duration_seconds",
+                cue.get("duration_seconds"),
+            )
+            synthesis_key = self._music_cache_key(
+                cue.get("model"),
+                cue.get("prompt"),
+                duration,
+            )
+            if synthesis_key in seen_music_keys:
+                if synthesis_key in resolved_music_keys:
+                    cached_items += 1
+                continue
+            seen_music_keys.add(synthesis_key)
             if completed_item(item_key):
+                resolved_music_keys.add(synthesis_key)
                 continue
             music_cache = _music_cache_reference(
                 descriptor,
@@ -8271,10 +8332,6 @@ class BatchProducer:
                 cue_index,
             )
             if music_cache is not None:
-                duration = cue.get(
-                    "synthesis_duration_seconds",
-                    cue.get("duration_seconds"),
-                )
                 locally_available = self._read_music_cache(
                     music_cache.get("key_sha256"),
                     model=cue.get("model"),
@@ -8295,6 +8352,7 @@ class BatchProducer:
                     ) is not None
                 if locally_available:
                     cached_items += 1
+                    resolved_music_keys.add(synthesis_key)
                 else:
                     remaining_music += 1
                 continue
@@ -8310,6 +8368,7 @@ class BatchProducer:
                 ),
             ):
                 cached_items += 1
+                resolved_music_keys.add(synthesis_key)
             else:
                 remaining_music += 1
 
@@ -8776,6 +8835,16 @@ class BatchProducer:
             "orphan_in_flight",
         }
 
+    @staticmethod
+    def _archive_recovered_failures(job):
+        failures = job.get("failures")
+        if not isinstance(failures, list) or not failures:
+            return
+        job.setdefault("recovered_failures", []).extend(
+            copy.deepcopy(failures)
+        )
+        job["failures"] = []
+
     def verify_continue_job(self, job_id):
         job = self._load_job(job_id)
         if not self._continue_eligible(job) or job.get("mode") != "execute":
@@ -9018,10 +9087,12 @@ class BatchProducer:
                         "interrupted_item_label",
                         "billing_may_have_occurred",
                         "interrupted_item_key_sha256",
+                        "stopped_at",
                     )
                 }
                 job_before_continue = copy.deepcopy(job)
                 job["continued_from_stop"] = old_stop
+                self._archive_recovered_failures(job)
                 job["completed_item_keys"] = verification["verified_item_keys"]
                 job["completed_items"] = verification["verified_clips"]
                 job["total_items"] = verification["total_clips"]
@@ -9064,8 +9135,14 @@ class BatchProducer:
                     "interrupted_item_label",
                     "billing_may_have_occurred",
                     "interrupted_item_key_sha256",
+                    "stopped_at",
+                    "finished_at",
                 ):
                     job.pop(key, None)
+                job.setdefault("continuation_timestamps", []).append({
+                    "kind": "continued",
+                    "at": time.time(),
+                })
                 self._pause_requested.clear()
                 self._cancel_requested.clear()
                 self._save_job(job)
@@ -10186,6 +10263,21 @@ class BatchProducer:
                 )
             self._pause_requested.clear()
             self._cancel_requested.clear()
+            prior_stop = {
+                key: copy.deepcopy(job.get(key))
+                for key in (
+                    "stop_reason_code",
+                    "stop_reason_title",
+                    "stop_reason_detail",
+                    "interrupted_item_label",
+                    "billing_may_have_occurred",
+                    "stopped_at",
+                )
+                if key in job
+            }
+            if prior_stop:
+                job.setdefault("recovered_stops", []).append(prior_stop)
+            self._archive_recovered_failures(job)
             job.pop("rate_limited_models", None)
             job.pop("tts_model_status", None)
             for key in (
@@ -10195,6 +10287,8 @@ class BatchProducer:
                 "interrupted_item_label",
                 "billing_may_have_occurred",
                 "interrupted_item_key_sha256",
+                "stopped_at",
+                "finished_at",
             ):
                 job.pop(key, None)
             if job.get("mode") == "execute":
@@ -10204,6 +10298,10 @@ class BatchProducer:
             job["stage"] = "resuming"
             job["next_action"] = "Checking saved recordings on disk..."
             job["updated_at"] = time.time()
+            job.setdefault("continuation_timestamps", []).append({
+                "kind": "resumed",
+                "at": job["updated_at"],
+            })
             self._save_job(job)
             self._worker = threading.Thread(
                 target=self._run_job,
@@ -11337,6 +11435,55 @@ class BatchProducer:
                 if status in TERMINAL_STATES or status == "paused":
                     continue
                 if job.get("in_flight"):
+                    interrupted_request = job.get("in_flight")
+                    if (
+                        isinstance(interrupted_request, dict)
+                        and interrupted_request.get("timing_failure_recorded")
+                        is not True
+                        and (
+                            interrupted_request.get("connect_attempted_at")
+                            is not None
+                            or interrupted_request.get("request_sent_at")
+                            is not None
+                        )
+                    ):
+                        sent_at = interrupted_request.get("request_sent_at")
+                        connect_at = interrupted_request.get(
+                            "connect_attempted_at"
+                        )
+                        elapsed_start = (
+                            sent_at
+                            if isinstance(sent_at, (int, float))
+                            else connect_at
+                        )
+                        detected_at = time.time()
+                        diagnostics = job.setdefault(
+                            "provider_request_diagnostics",
+                            [],
+                        )
+                        diagnostics.append({
+                            "model": interrupted_request.get("model"),
+                            "item_kind": interrupted_request.get(
+                                "item_kind"
+                            ),
+                            "connect_attempted_at": connect_at,
+                            "request_sent_at": sent_at,
+                            "failed_at": None,
+                            "interruption_detected_at": detected_at,
+                            "elapsed_seconds": (
+                                round(
+                                    max(0.0, detected_at - elapsed_start),
+                                    3,
+                                )
+                                if isinstance(elapsed_start, (int, float))
+                                else None
+                            ),
+                            "elapsed_basis": (
+                                "send" if sent_at is not None else "connect"
+                            ),
+                            "failure_stage": "interrupted",
+                            "error_code": "orphan_in_flight",
+                        })
                     self._persist_generation_recovery(
                         job,
                         status="billing_uncertain",
@@ -11663,6 +11810,7 @@ class BatchProducer:
                 if import_result.get("playback_readiness") == "ready":
                     job["status"] = "completed"
                     job["outcome"] = "ready"
+                    self._archive_recovered_failures(job)
                     job["next_action"] = (
                         "The validated package is available in the prepared library."
                     )
@@ -11957,6 +12105,55 @@ class BatchProducer:
         job["requests_counted"] = request_count
         self._save_job(job)
 
+    def _provider_request_timing_callback(self, job, model, item_kind):
+        def record(event, timestamp, *, error_code=None):
+            in_flight = job.get("in_flight")
+            if not isinstance(in_flight, dict):
+                return
+            if event == "connect_attempt":
+                in_flight["connect_attempted_at"] = timestamp
+            elif event == "request_sent":
+                in_flight["request_sent_at"] = timestamp
+            elif event == "failed":
+                if in_flight.get("timing_failure_recorded") is True:
+                    return
+                in_flight["failed_at"] = timestamp
+                in_flight["timing_failure_recorded"] = True
+                connect_at = in_flight.get("connect_attempted_at")
+                sent_at = in_flight.get("request_sent_at")
+                start_at = sent_at if isinstance(sent_at, (int, float)) else connect_at
+                elapsed = (
+                    max(0.0, timestamp - start_at)
+                    if isinstance(start_at, (int, float))
+                    else None
+                )
+                diagnostics = job.setdefault(
+                    "provider_request_diagnostics",
+                    [],
+                )
+                diagnostics.append({
+                    "model": model,
+                    "item_kind": item_kind,
+                    "connect_attempted_at": connect_at,
+                    "request_sent_at": sent_at,
+                    "failed_at": timestamp,
+                    "elapsed_seconds": (
+                        round(elapsed, 3) if elapsed is not None else None
+                    ),
+                    "elapsed_basis": "send" if sent_at is not None else "connect",
+                    "failure_stage": "post_send" if sent_at is not None else "pre_send",
+                    "error_code": (
+                        error_code[:80]
+                        if isinstance(error_code, str)
+                        else "provider_error"
+                    ),
+                })
+            else:
+                return
+            self._save_job(job)
+
+        return record
+
     def cancel_job(self, job_id):
         job = self._load_job(job_id)
         if job.get("status") not in {
@@ -12028,6 +12225,7 @@ class BatchProducer:
             if isinstance(key, str) and re.fullmatch(r"[a-f0-9]{64}", key)
         } if isinstance(completed_keys, list) else set()
         total_items = self._item_count(descriptor)
+        music_audio_by_key = {}
         for cue_index, cue in enumerate(descriptor.get("music", [])):
             if not isinstance(cue, dict) or cue.get("reuse"):
                 continue
@@ -12036,12 +12234,21 @@ class BatchProducer:
                 continue
             if self._pause_or_cancel(job):
                 return False
+            synthesis_key = self._music_cache_key(
+                cue.get("model"),
+                cue.get("prompt"),
+                cue.get(
+                    "synthesis_duration_seconds",
+                    cue.get("duration_seconds"),
+                ),
+            )
+            audio = music_audio_by_key.get(synthesis_key)
             cache_ref = _music_cache_reference(
                 descriptor,
                 cue,
                 cue_index,
             )
-            if cache_ref is not None:
+            if audio is None and cache_ref is not None:
                 cached_music = self._read_music_cache(
                     cache_ref.get("key_sha256"),
                     model=cue.get("model"),
@@ -12061,7 +12268,7 @@ class BatchProducer:
                         stage="audio_resolution",
                     )
                 audio = cached_music["audio"]
-            else:
+            elif audio is None:
                 audio = self._get_or_create_audio(
                     job,
                     descriptor,
@@ -12076,6 +12283,7 @@ class BatchProducer:
                     job_provider=job_provider,
                 )
             if audio:
+                music_audio_by_key[synthesis_key] = audio
                 self._mark_item_complete(job, item_key, total_items)
                 completed_keys.add(_sha256(item_key.encode("utf-8")))
         return True
@@ -12208,10 +12416,22 @@ class BatchProducer:
 
         music_by_event = {event_id: [] for event_id in event_ids}
         total_items = self._item_count(descriptor)
+        music_audio_by_key = {}
         for cue_index, cue in enumerate(music):
             if self._pause_or_cancel(job):
                 return products
             audio = None
+            synthesis_key = None
+            if not cue.get("reuse"):
+                synthesis_key = self._music_cache_key(
+                    cue.get("model"),
+                    cue.get("prompt"),
+                    cue.get(
+                        "synthesis_duration_seconds",
+                        cue.get("duration_seconds"),
+                    ),
+                )
+                audio = music_audio_by_key.get(synthesis_key)
             cache_ref = _music_cache_reference(
                 descriptor,
                 cue,
@@ -12279,6 +12499,8 @@ class BatchProducer:
                     )
                 job["warning_codes"].append("optional_music_missing")
                 continue
+            if synthesis_key is not None:
+                music_audio_by_key[synthesis_key] = audio
             try:
                 audio = self._normalize_music(audio, job["job_id"], cue_index)
             except (OSError, BatchProductionError):
@@ -12306,6 +12528,7 @@ class BatchProducer:
                 "crossfade_ms": cue.get("crossfade_ms", 400),
             })
             if not cue.get("reuse"):
+                music_audio_by_key[synthesis_key] = audio
                 self._mark_item_complete(
                     job,
                     f"music:{cue_index}",
@@ -13295,6 +13518,23 @@ class BatchProducer:
                     stage="provider_request",
                 )
         self._save_job(job)
+        timing_callback = (
+            self._provider_request_timing_callback(
+                job,
+                model,
+                "music" if model in LYRIA_MODELS else "speech",
+            )
+            if (
+                job.get("mode") == "execute"
+                and isinstance(provider_adapter, GeminiAudioProvider)
+            )
+            else None
+        )
+        request_options = (
+            {"request_timing_callback": timing_callback}
+            if timing_callback is not None
+            else {}
+        )
         try:
             if model in TTS_MODELS:
                 if multi_speaker_turns is not None:
@@ -13302,6 +13542,7 @@ class BatchProducer:
                         multi_speaker_turns,
                         multi_speaker_voice_map,
                         model,
+                        **request_options,
                     )
                 else:
                     result = provider.synthesize_speech(
@@ -13309,11 +13550,17 @@ class BatchProducer:
                         voice,
                         direction=direction,
                         model=model,
+                        **request_options,
                     )
                 if job["mode"] == "mock" and not result.startswith(b"RIFF"):
                     result = _pcm_to_wav(result)
             elif model in LYRIA_MODELS:
-                result = provider.generate_music(text, model, duration)
+                result = provider.generate_music(
+                    text,
+                    model,
+                    duration,
+                    **request_options,
+                )
             else:
                 raise BatchProductionError(
                     "provider_model_invalid",
@@ -14805,6 +15052,15 @@ class BatchProducer:
         return max(known_revisions) + 1
 
     def _write_report(self, job, descriptor):
+        if job.get("status") in {"completed", "needs_review"}:
+            job.setdefault("finished_at", time.time())
+        elif job.get("status") in {
+            "failed",
+            "billing_uncertain",
+            "cancelled",
+            "paused",
+        }:
+            job.setdefault("stopped_at", time.time())
         failures = job.get("failures", [])
         speech_summary = job.get("speech_call_summary")
         if not isinstance(speech_summary, dict):
@@ -14815,11 +15071,107 @@ class BatchProducer:
         multi_speaker_diagnostics = job.get("multi_speaker_diagnostics")
         if not isinstance(multi_speaker_diagnostics, list):
             multi_speaker_diagnostics = []
+        request_timing_diagnostics = job.get(
+            "provider_request_diagnostics"
+        )
+        if not isinstance(request_timing_diagnostics, list):
+            request_timing_diagnostics = []
+        continuation_timestamps = job.get("continuation_timestamps")
+        if not isinstance(continuation_timestamps, list):
+            continuation_timestamps = []
+        timing_lines = []
+        for item in request_timing_diagnostics:
+            if not isinstance(item, dict):
+                continue
+            item_kind = (
+                item.get("item_kind")
+                if isinstance(item.get("item_kind"), str)
+                and item.get("item_kind") in {"speech", "music"}
+                else "audio"
+            )
+            model_value = item.get("model")
+            model = (
+                model_value
+                if isinstance(model_value, str)
+                and model_value in TTS_MODELS | LYRIA_MODELS
+                else "unknown"
+            )
+            connect_at = _format_utc_timestamp(
+                item.get("connect_attempted_at")
+            )
+            sent_at = _format_utc_timestamp(item.get("request_sent_at"))
+            failed_at = _format_utc_timestamp(item.get("failed_at"))
+            interrupted_at = _format_utc_timestamp(
+                item.get("interruption_detected_at")
+            )
+            row = (
+                f"  {item_kind} ({model}): connect attempted at UTC "
+                f"{connect_at}; "
+                + (
+                    f"request sent at UTC {sent_at}"
+                    if sent_at != "unavailable"
+                    else "no request bytes sent"
+                )
+            )
+            if item.get("failure_stage") == "interrupted":
+                row += (
+                    "; exact failure time unavailable after abrupt worker "
+                    f"stop; interruption detected at UTC {interrupted_at}"
+                )
+            else:
+                row += f"; failed at UTC {failed_at}"
+            elapsed = item.get("elapsed_seconds")
+            if (
+                isinstance(elapsed, (int, float))
+                and not isinstance(elapsed, bool)
+                and math.isfinite(elapsed)
+                and elapsed >= 0
+            ):
+                if item.get("failure_stage") == "interrupted":
+                    row += (
+                        f"; elapsed through recovery was {elapsed:.1f}s "
+                        f"from {item.get('elapsed_basis', 'connect')}"
+                    )
+                elif item.get("failure_stage") == "post_send":
+                    if item.get("error_code") == "billing_uncertain_timeout":
+                        wait_detail = "before read timeout"
+                    else:
+                        wait_detail = (
+                            "before provider response failure "
+                            f"({item.get('error_code', 'provider_error')})"
+                        )
+                    row += f"; waited {elapsed:.1f}s after send {wait_detail}"
+                else:
+                    if item.get("error_code") == "provider_connect_timeout":
+                        row += (
+                            f"; connect timed out after {elapsed:.1f}s before send"
+                        )
+                    else:
+                        row += f"; connect failed after {elapsed:.1f}s before send"
+            timing_lines.append(row)
         lines = [
             f"Outcome: {str(job.get('outcome') or job.get('status')).upper()}",
             f"Job: {job['job_id']}",
             f"Status: {job.get('status')}",
             f"Stage: {job.get('stage')}",
+            f"Job started at UTC: {_format_utc_timestamp(job.get('started_at'))}",
+            *(
+                f"Job {item.get('kind')} at UTC: "
+                f"{_format_utc_timestamp(item.get('at'))}"
+                for item in continuation_timestamps
+                if isinstance(item, dict)
+                and item.get("kind") in {"continued", "resumed"}
+            ),
+            *(
+                [f"Job finished at UTC: {_format_utc_timestamp(job.get('finished_at'))}"]
+                if job.get("finished_at") is not None
+                else []
+            ),
+            *(
+                [f"Job stopped at UTC: {_format_utc_timestamp(job.get('stopped_at'))}"]
+                if job.get("stopped_at") is not None
+                else []
+            ),
             f"Plan SHA-256: {job.get('plan_hash')}",
             f"Playback events: {job.get('event_count', 0)}",
             f"Provider requests planned: {job.get('request_count', 0)}",
@@ -14829,6 +15181,8 @@ class BatchProducer:
                 f"{job.get('requests_counted', job.get('requests_started', 0))}"
             ),
             f"HTTP 429 rate-limit rejections: {job.get('rate_limit_rejections', 0)}",
+            "Provider request timing diagnostics (UTC; no prompts or dialogue):",
+            *(timing_lines or ["  none recorded"]),
             f"Provider mode: {job.get('mode')}",
             "Provider calls: " + (
                 "0 (offline mode)"

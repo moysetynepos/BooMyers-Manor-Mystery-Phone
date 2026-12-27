@@ -168,6 +168,7 @@
   let batchBusy = false;
   let batchJobsLoaded = false;
   let batchPollingTimer = null;
+  let batchPollingController = null;
   let ambienceRepairAdventureId = "";
   let ambienceRepairRevision = "";
   let ambienceRepairFile = null;
@@ -514,7 +515,8 @@
         ...options,
         headers,
       });
-    } catch (_error) {
+    } catch (error) {
+      if (options.signal?.aborted || error?.name === "AbortError") throw error;
       throw new Error(
         `Request to ${path.split("?")[0]} could not reach the BooMyers API. Check Home Assistant ingress connectivity and retry.`,
       );
@@ -1823,6 +1825,16 @@
   });
 
   document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      clearTimeout(batchPollingTimer);
+      batchPollingTimer = null;
+      batchPollingController?.abort();
+      batchPollingController = null;
+    } else if (currentPage === "production") {
+      batchPollingController?.abort();
+      batchPollingController = null;
+      scheduleBatchProgress();
+    }
     if (document.hidden && !audio.paused && !audio.ended) {
       audio.dataset.interrupted = "true";
     } else if (!document.hidden && !audio.paused && !audio.ended) {
@@ -4617,6 +4629,8 @@
               if (!selectedJob) return;
               clearTimeout(batchPollingTimer);
               batchPollingTimer = null;
+              batchPollingController?.abort();
+              batchPollingController = null;
               batchJob = selectedJob;
               batchError = "";
               renderProduction();
@@ -7007,22 +7021,38 @@
   }
 
   function scheduleBatchProgress() {
-    if (!batchJob?.job_id || currentPage !== "production") return;
+    if (
+      !batchJob?.job_id
+      || currentPage !== "production"
+      || document.hidden
+    ) return;
     clearTimeout(batchPollingTimer);
     batchPollingTimer = setTimeout(async () => {
       const jobId = batchJob?.job_id;
       if (!jobId || currentPage !== "production") return;
+      const controller = typeof AbortController === "function"
+        ? new AbortController()
+        : null;
+      batchPollingController = controller;
       try {
-        const progress = await api(`api/batch-production/jobs/${jobId}/progress`);
+        const progress = await api(
+          `api/batch-production/jobs/${jobId}/progress`,
+          controller ? { signal: controller.signal } : {},
+        );
         if (batchJob?.job_id !== jobId) return;
         rememberBatchJob(progress);
         if (currentPage === "production") renderProduction();
       } catch (error) {
+        if (controller?.signal.aborted || error?.name === "AbortError" || document.hidden) return;
         batchError = formatErrorForDisplay(
           error,
           "Batch progress is temporarily unavailable.",
         );
         if (currentPage === "production") renderProduction();
+      } finally {
+        if (batchPollingController === controller) {
+          batchPollingController = null;
+        }
       }
     }, 1000);
   }

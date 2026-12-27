@@ -8,7 +8,9 @@ import math
 import os
 import socket
 import ssl
+import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -31,6 +33,7 @@ LYRIA_MODELS = frozenset({
 SUPPORTED_MODELS = TTS_MODELS | LYRIA_MODELS
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 180
+CONNECT_TIMEOUT_SECONDS = 20
 MIN_REQUEST_TIMEOUT_SECONDS = 30
 MAX_REQUEST_TIMEOUT_SECONDS = 300
 MAX_RENDERED_TTS_DIRECTION_CHARS = 4096
@@ -102,9 +105,39 @@ class _ProviderPreSendTimeout(TimeoutError):
     """A connection timeout occurred before the HTTP request body was sent."""
 
 
+class _ProviderPreSendConnectionError(OSError):
+    """A connection setup failure occurred before the HTTP request was sent."""
+
+
 class _ProviderHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(
+        self,
+        *args,
+        timing_callback=None,
+        response_timeout=None,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        self._timing_callback = timing_callback
+        self._provider_connection_ready = False
+        self._provider_request_sent = False
+        self._response_timeout = (
+            response_timeout
+            if isinstance(response_timeout, (int, float))
+            and not isinstance(response_timeout, bool)
+            and response_timeout > 0
+            else self.timeout
+        )
+
+    def _notify_timing(self, event):
+        if callable(self._timing_callback):
+            self._timing_callback(event, time.time(), error_code=None)
+
     def connect(self):
+        response_timeout = self._response_timeout
+        self.timeout = CONNECT_TIMEOUT_SECONDS
         try:
+            self._notify_timing("connect_attempt")
             super().connect()
         except ssl.SSLError as error:
             self.close()
@@ -116,11 +149,62 @@ class _ProviderHTTPSConnection(http.client.HTTPSConnection):
             raise _ProviderPreSendTimeout(
                 "The connection timed out before the request was sent."
             ) from error
+        except OSError as error:
+            self.close()
+            raise _ProviderPreSendConnectionError(
+                "The provider connection failed before the request was sent."
+            ) from error
+        except Exception:
+            self.close()
+            raise
+        finally:
+            self.timeout = response_timeout
+        self._provider_connection_ready = True
+        try:
+            if self.sock is not None:
+                self._enable_keepalive(self.sock)
+                if (
+                    isinstance(response_timeout, (int, float))
+                    and not isinstance(response_timeout, bool)
+                    and response_timeout > 0
+                ):
+                    self.sock.settimeout(response_timeout)
+        except OSError as error:
+            self.close()
+            raise _ProviderPreSendConnectionError(
+                "The provider connection setup failed before the request was sent."
+            ) from error
+
+    @staticmethod
+    def _enable_keepalive(sock):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError:
+            return
+        if not sys.platform.startswith("linux"):
+            return
+        for option_name, value in (
+            ("TCP_KEEPIDLE", 30),
+            ("TCP_KEEPINTVL", 10),
+            ("TCP_KEEPCNT", 6),
+        ):
+            option = getattr(socket, option_name, None)
+            if option is not None:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, option, value)
+                except OSError:
+                    continue
+
+    def send(self, data):
+        if data and self._provider_connection_ready and not self._provider_request_sent:
+            self._notify_timing("request_sent")
+            self._provider_request_sent = True
+        return super().send(data)
 
     def getresponse(self, *args, **kwargs):
         try:
             return super().getresponse(*args, **kwargs)
-        except http.client.HTTPException:
+        except Exception:
             self.close()
             raise
 
@@ -130,7 +214,26 @@ class _ProviderHTTPSHandler(urllib.request.HTTPSHandler):
         kwargs = {"context": self._context}
         if hasattr(self, "_check_hostname"):
             kwargs["check_hostname"] = self._check_hostname
+        timing_callback = getattr(
+            request,
+            "_provider_timing_callback",
+            None,
+        )
+        if callable(timing_callback):
+            kwargs["timing_callback"] = timing_callback
+        response_timeout = getattr(
+            request,
+            "_provider_response_timeout",
+            None,
+        )
+        if response_timeout is not None:
+            kwargs["response_timeout"] = response_timeout
         return self.do_open(_ProviderHTTPSConnection, request, **kwargs)
+
+
+def _notify_request_timing(callback, event, error_code=None):
+    if callable(callback):
+        callback(event, time.time(), error_code=error_code)
 
 
 def _definite_pre_send_failure(error):
@@ -142,6 +245,7 @@ def _definite_pre_send_failure(error):
             ConnectionRefusedError,
             _ProviderTLSHandshakeError,
             _ProviderPreSendTimeout,
+            _ProviderPreSendConnectionError,
         ),
     )
 
@@ -358,6 +462,7 @@ class ElevenLabsSfxProvider:
                 "xi-api-key": self._api_key(),
                 "Content-Type": "application/json",
                 "Accept": "audio/mpeg",
+                "Connection": "close",
             },
             method="POST",
         )
@@ -563,7 +668,14 @@ class GeminiAudioProvider:
         self.timeout_seconds = _request_timeout_seconds(configured_timeout)
         self.api_key_provider = api_key_provider
 
-    def synthesize_speech(self, text, voice, direction="", model="gemini-3.8-flash-tts"):
+    def synthesize_speech(
+        self,
+        text,
+        voice,
+        direction="",
+        model="gemini-3.8-flash-tts",
+        request_timing_callback=None,
+    ):
         if model not in TTS_MODELS:
             raise ProviderAudioError("unsupported_model", "The selected speech model is unsupported.")
         if not isinstance(text, str) or not text.strip() or len(text) > 4000:
@@ -597,23 +709,40 @@ class GeminiAudioProvider:
         response = self._post_json(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
             payload,
+            request_timing_callback=request_timing_callback,
         )
         try:
             pcm = engine._tts_pcm_from_response(response)
         except Exception:
+            _notify_request_timing(
+                request_timing_callback,
+                "failed",
+                "incomplete_stream",
+            )
             raise BillingUncertainTimeoutError(
                 "The provider response did not contain complete usable speech audio.",
                 code="incomplete_stream",
                 timeout_seconds=self.timeout_seconds,
             ) from None
         if not pcm or len(pcm) % 2:
+            _notify_request_timing(
+                request_timing_callback,
+                "failed",
+                "invalid_audio",
+            )
             raise BillingUncertainTimeoutError(
                 "The provider response contained incomplete speech audio.",
                 code="invalid_audio",
             )
         return pcm
 
-    def synthesize_multi_speaker_speech(self, turns, speaker_voices, model):
+    def synthesize_multi_speaker_speech(
+        self,
+        turns,
+        speaker_voices,
+        model,
+        request_timing_callback=None,
+    ):
         if model not in TTS_MODELS:
             raise ProviderAudioError(
                 "unsupported_model",
@@ -695,23 +824,40 @@ class GeminiAudioProvider:
         response = self._post_json(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
             payload,
+            request_timing_callback=request_timing_callback,
         )
         try:
             pcm = engine._tts_pcm_from_response(response)
         except Exception:
+            _notify_request_timing(
+                request_timing_callback,
+                "failed",
+                "incomplete_stream",
+            )
             raise BillingUncertainTimeoutError(
                 "The provider response did not contain complete usable multi-speaker audio.",
                 code="incomplete_stream",
                 timeout_seconds=self.timeout_seconds,
             ) from None
         if not pcm or len(pcm) % 2:
+            _notify_request_timing(
+                request_timing_callback,
+                "failed",
+                "invalid_audio",
+            )
             raise BillingUncertainTimeoutError(
                 "The provider response contained incomplete multi-speaker audio.",
                 code="invalid_audio",
             )
         return pcm
 
-    def generate_music(self, prompt, model, duration_seconds):
+    def generate_music(
+        self,
+        prompt,
+        model,
+        duration_seconds,
+        request_timing_callback=None,
+    ):
         if model not in LYRIA_MODELS:
             raise ProviderAudioError("unsupported_model", "The selected music model is unsupported.")
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 4000:
@@ -727,13 +873,22 @@ class GeminiAudioProvider:
                 "Content-Type": "application/json",
                 "Accept": "application/json",
                 "x-goog-api-key": self._api_key(),
+                "Connection": "close",
             },
             method="POST",
         )
-        response_body = self._open(request)
+        response_body = self._open(
+            request,
+            request_timing_callback=request_timing_callback,
+        )
         try:
             data = json.loads(response_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
+            _notify_request_timing(
+                request_timing_callback,
+                "failed",
+                "incomplete_stream",
+            )
             raise BillingUncertainTimeoutError(
                 "The provider response was incomplete or invalid.",
                 code="incomplete_stream",
@@ -758,12 +913,22 @@ class GeminiAudioProvider:
         try:
             audio = base64.b64decode(encoded, validate=True)
         except (ValueError, TypeError):
+            _notify_request_timing(
+                request_timing_callback,
+                "failed",
+                "incomplete_stream",
+            )
             raise BillingUncertainTimeoutError(
                 "The provider response contained incomplete music audio.",
                 code="incomplete_stream",
                 timeout_seconds=self.timeout_seconds,
             ) from None
         if not audio:
+            _notify_request_timing(
+                request_timing_callback,
+                "failed",
+                "invalid_audio",
+            )
             raise BillingUncertainTimeoutError(
                 "The provider response contained no usable music audio.",
                 code="invalid_audio",
@@ -792,7 +957,13 @@ class GeminiAudioProvider:
             )
         return value
 
-    def _post_json(self, url, payload):
+    def _post_json(
+        self,
+        url,
+        payload,
+        *,
+        request_timing_callback=None,
+    ):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(
             url,
@@ -800,20 +971,32 @@ class GeminiAudioProvider:
             headers={
                 "Content-Type": "application/json",
                 "x-goog-api-key": self._api_key(),
+                "Connection": "close",
             },
             method="POST",
         )
-        response_body = self._open(request)
+        response_body = self._open(
+            request,
+            request_timing_callback=request_timing_callback,
+        )
         try:
             return json.loads(response_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
+            _notify_request_timing(
+                request_timing_callback,
+                "failed",
+                "incomplete_stream",
+            )
             raise BillingUncertainTimeoutError(
                 "The provider response was incomplete or invalid.",
                 code="incomplete_stream",
                 timeout_seconds=self.timeout_seconds,
             ) from None
 
-    def _open(self, request):
+    def _open(self, request, *, request_timing_callback=None):
+        if callable(request_timing_callback):
+            request._provider_timing_callback = request_timing_callback
+            request._provider_response_timeout = self.timeout_seconds
         try:
             with self.opener.open(request, timeout=self.timeout_seconds) as response:
                 final = urllib.parse.urlsplit(response.geturl())
@@ -846,42 +1029,91 @@ class GeminiAudioProvider:
                         status_code=status_code,
                     )
                 content = response.read(MAX_RESPONSE_BYTES + 1)
+        except ProviderAudioError as error:
+            _notify_request_timing(
+                request_timing_callback,
+                "failed",
+                error.code,
+            )
+            raise
         except urllib.error.HTTPError as error:
             error.close()
             if error.code == 429:
-                raise ProviderAudioError(
+                provider_error = ProviderAudioError(
                     "rate_limited",
                     "The provider rejected the request due to rate limiting.",
                     status_code=error.code,
-                ) from None
-            if error.code == 408 or error.code >= 500:
-                raise BillingUncertainTimeoutError(
+                )
+            elif error.code == 408 or error.code >= 500:
+                provider_error = BillingUncertainTimeoutError(
                     f"The provider returned HTTP {error.code}; do not retry.",
                     status_code=error.code,
                     code="provider_rejected",
                     timeout_seconds=self.timeout_seconds,
-                ) from None
-            raise ProviderAudioError(
-                "provider_rejected",
-                f"The provider returned HTTP {error.code}.",
-                status_code=error.code,
-            ) from None
+                )
+            else:
+                provider_error = ProviderAudioError(
+                    "provider_rejected",
+                    f"The provider returned HTTP {error.code}.",
+                    status_code=error.code,
+                )
+            _notify_request_timing(
+                request_timing_callback,
+                "failed",
+                provider_error.code,
+            )
+            raise provider_error from None
         except (TimeoutError, socket.timeout) as error:
-            if _definite_pre_send_failure(error):
-                raise ProviderAudioError(
+            pre_send = _definite_pre_send_failure(error)
+            if pre_send:
+                provider_error = ProviderAudioError(
                     "provider_connection_failed",
                     "The provider connection timed out before the request was sent.",
-                ) from None
-            raise BillingUncertainTimeoutError(
-                "The provider request timed out or its response was incomplete; do not retry.",
-                timeout_seconds=self.timeout_seconds,
-            ) from None
+                )
+                timing_error_code = "provider_connect_timeout"
+            else:
+                provider_error = BillingUncertainTimeoutError(
+                    "The provider request timed out or its response was incomplete; do not retry.",
+                    timeout_seconds=self.timeout_seconds,
+                )
+                timing_error_code = provider_error.code
+            _notify_request_timing(
+                request_timing_callback,
+                "failed",
+                timing_error_code,
+            )
+            raise provider_error from None
         except (http.client.HTTPException, OSError, urllib.error.URLError) as error:
-            raise _network_failure(
+            provider_error = _network_failure(
                 error,
                 timeout_seconds=self.timeout_seconds,
-            ) from None
+            )
+            reason = (
+                error.reason
+                if isinstance(error, urllib.error.URLError)
+                else error
+            )
+            timing_error_code = (
+                "provider_connect_timeout"
+                if isinstance(reason, _ProviderPreSendTimeout)
+                else "provider_tls_handshake_failed"
+                if isinstance(reason, _ProviderTLSHandshakeError)
+                else "provider_connect_failed"
+                if _definite_pre_send_failure(error)
+                else provider_error.code
+            )
+            _notify_request_timing(
+                request_timing_callback,
+                "failed",
+                timing_error_code,
+            )
+            raise provider_error from None
         if len(content) > MAX_RESPONSE_BYTES:
+            _notify_request_timing(
+                request_timing_callback,
+                "failed",
+                "incomplete_stream",
+            )
             raise BillingUncertainTimeoutError(
                 "The provider response exceeded the safe size limit.",
                 code="incomplete_stream",
